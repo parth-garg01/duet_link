@@ -31,3 +31,36 @@ if(WIN32)
   if(IPD_CHECK_IDDCX)
     set(IPD_HAVE_IDDCX ON)
   endif()
+
+  if(IPD_CHECK_SWDEVICE)
+    set(IPD_HAVE_SWDEVICE ON)
+  endif()
+
+  if(NOT IPD_HAVE_D3D11)
+    message(WARNING
+      "Direct3D 11 headers were not found. GPU frame acquisition and the hardware "
+      "encoder will be compiled out, leaving only the synthetic capture backend. "
+      "Install the Windows SDK to build the full pipeline.")
+  endif()
+
+  if(NOT IPD_HAVE_MEDIA_FOUNDATION)
+    message(WARNING
+      "Media Foundation headers were not found. The hardware H.264 encoder will be "
+      "compiled out. Install the Windows SDK to build it.")
+  endif()
+
+  if(NOT IPD_HAVE_IDDCX)
+    message(STATUS
+      "IddCx headers were not found. This is expected: the indirect display driver "
+      "is built separately with the Windows Driver Kit. See windows/driver/README.md.")
+  endif()
+endif()
+
+# The software device API is what actually creates and removes the virtual
+# monitor. When swdevice.h is missing the controller resolves the same entry
+# points from cfgmgr32.dll at run time instead, so no functionality is lost.
+if(WIN32 AND NOT IPD_HAVE_SWDEVICE)
+  message(STATUS
+    "swdevice.h was not found; the software device API will be resolved dynamically "
+    "from cfgmgr32.dll at run time.")
+endif()
