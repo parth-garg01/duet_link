@@ -321,4 +321,153 @@ IPD_TEST(DisconnectRejectsUnknownReasonCode) {
   IPD_EXPECT_FALSE(DisconnectMessage::Decode(r, out));
 }
 
+IPD_TEST(TelemetryRoundTrip) {
+  TelemetryReportMessage in;
+  in.decoded_fps = 59.8f;
+  in.rendered_fps = 59.9f;
+  in.decode_ms = 3.2f;
+  in.render_ms = 1.8f;
+  in.rtt_ms = 4.1f;
+  in.frames_received = 3600;
+  in.frames_dropped = 2;
+  in.queue_depth = 1;
+
+  std::vector<std::uint8_t> payload;
+  in.Encode(payload);
+
+  ByteReader r(payload);
+  TelemetryReportMessage out;
+  IPD_EXPECT_TRUE(TelemetryReportMessage::Decode(r, out));
+  IPD_EXPECT_NEAR(out.decoded_fps, 59.8, 0.01);
+  IPD_EXPECT_EQ(out.frames_received, 3600u);
+  IPD_EXPECT_EQ(out.frames_dropped, 2u);
+}
+
+IPD_TEST(BuildControlFrameProducesParsableFrame) {
+  PingMessage ping;
+  ping.sent_us = 123456789;
+  ping.sequence = 11;
+  std::vector<std::uint8_t> payload;
+  ping.Encode(payload);
+
+  const auto frame = BuildControlFrame(ControlType::kPing, 11, payload);
+  IPD_EXPECT_EQ(frame.size(), kControlHeaderBytes + payload.size());
+
+  const auto header = ControlHeader::Decode(frame.data(), frame.size());
+  IPD_EXPECT_TRUE(header.has_value());
+  if (!header) return;
+  IPD_EXPECT_EQ(header->payload_length, static_cast<std::uint32_t>(payload.size()));
+
+  ByteReader r(frame.data() + kControlHeaderBytes, header->payload_length);
+  PingMessage out;
+  IPD_EXPECT_TRUE(PingMessage::Decode(r, out));
+  IPD_EXPECT_EQ(out.sent_us, 123456789ull);
+}
+
+// Feeds a valid frame truncated at every possible length. None of these may
+// crash, and none may be accepted as complete.
+IPD_TEST(TruncatedFramesAreAlwaysRejectedAndNeverCrash) {
+  CapabilitiesMessage caps;
+  caps.supported_modes = {{1920, 1080, 60}};
+  caps.supported_codecs = {CodecId::kH264};
+  std::vector<std::uint8_t> payload;
+  caps.Encode(payload);
+  const auto frame = BuildControlFrame(ControlType::kCapabilities, 1, payload);
+
+  for (std::size_t len = 0; len < frame.size(); ++len) {
+    const auto header = ControlHeader::Decode(frame.data(), len);
+    if (!header) continue;  // short header, correctly refused
+    if (len < kControlHeaderBytes + header->payload_length) {
+      // The framing layer would wait for more bytes. Parsing what did arrive
+      // must still fail cleanly rather than read past the end.
+      ByteReader r(frame.data() + kControlHeaderBytes, len - kControlHeaderBytes);
+      CapabilitiesMessage out;
+      IPD_EXPECT_FALSE(CapabilitiesMessage::Decode(r, out));
+    }
+  }
+}
+
+// Every single byte flip on a valid frame must either parse into something
+// sane or be rejected. It must never trip an out of bounds read.
+IPD_TEST(BitFlipsNeverCauseOutOfBoundsReads) {
+  HelloMessage hello;
+  hello.device_id = "abcdef";
+  hello.device_name = "iPad";
+  hello.os_version = "18.0";
+  hello.app_version = "0.1.0";
+  std::vector<std::uint8_t> payload;
+  hello.Encode(payload);
+  const auto original = BuildControlFrame(ControlType::kHello, 1, payload);
+
+  for (std::size_t i = 0; i < original.size(); ++i) {
+    for (int bit = 0; bit < 8; ++bit) {
+      std::vector<std::uint8_t> frame = original;
+      frame[i] = static_cast<std::uint8_t>(frame[i] ^ (1 << bit));
+
+      const auto header = ControlHeader::Decode(frame.data(), frame.size());
+      if (!header) continue;
+      const std::size_t available = frame.size() - kControlHeaderBytes;
+      const std::size_t declared = header->payload_length;
+      const std::size_t usable = declared < available ? declared : available;
+      ByteReader r(frame.data() + kControlHeaderBytes, usable);
+      HelloMessage out;
+      (void)HelloMessage::Decode(r, out);  // may pass or fail, must not crash
+    }
+  }
+  IPD_EXPECT_TRUE(true);
+}
+
+// ---------------------------------------------------------------------------
+// Media packets
+// ---------------------------------------------------------------------------
+
+IPD_TEST(MediaHeaderRoundTrip) {
+  MediaHeader h;
+  h.type = MediaType::kVideoFragment;
+  h.media_token = 0xCAFEBABE;
+  h.frame_id = 1234;
+  h.capture_us = 987654321;
+  h.fragment_index = 2;
+  h.fragment_count = 5;
+  h.payload_length = 100;
+  h.flags = kFlagKeyframe | kFlagFrameStart;
+
+  std::vector<std::uint8_t> datagram(kMediaHeaderBytes + 100, 0x7F);
+  h.Encode(datagram.data());
+
+  MediaHeader out;
+  IPD_EXPECT_TRUE(MediaHeader::Decode(datagram.data(), datagram.size(), out));
+  IPD_EXPECT_EQ(out.frame_id, 1234u);
+  IPD_EXPECT_EQ(out.fragment_index, std::uint16_t{2});
+  IPD_EXPECT_EQ(out.fragment_count, std::uint16_t{5});
+  IPD_EXPECT_TRUE((out.flags & kFlagKeyframe) != 0);
+}
+
+IPD_TEST(MediaHeaderRejectsLengthMismatch) {
+  MediaHeader h;
+  h.type = MediaType::kVideoFragment;
+  h.fragment_count = 1;
+  h.payload_length = 500;  // claims 500 bytes
+
+  std::vector<std::uint8_t> datagram(kMediaHeaderBytes + 10);  // only 10 arrived
+  h.Encode(datagram.data());
+
+  MediaHeader out;
+  IPD_EXPECT_FALSE(MediaHeader::Decode(datagram.data(), datagram.size(), out));
+}
+
+IPD_TEST(MediaHeaderRejectsFragmentIndexBeyondCount) {
+  MediaHeader h;
+  h.type = MediaType::kVideoFragment;
+  h.fragment_index = 5;
+  h.fragment_count = 3;
+  h.payload_length = 0;
+
+  std::vector<std::uint8_t> datagram(kMediaHeaderBytes);
+  h.Encode(datagram.data());
+
+  MediaHeader out;
+  IPD_EXPECT_FALSE(MediaHeader::Decode(datagram.data(), datagram.size(), out));
+}
+
 IPD_TEST_MAIN("protocol")
