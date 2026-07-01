@@ -48,3 +48,22 @@ ipad/**/*.xcworkspace/xcuserdata/
 ipad/**/DerivedData/
 ipad/build/
 *.xcuserstate
+
+# Local configuration and runtime state. These hold pairing secrets and
+# per machine paths, and must never be committed.
+*.log
+*.log.*
+ipaddisplay.conf
+paired_devices.dat
+local.settings
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*~
+
+# Operating system
+Thumbs.db
+desktop.ini
+.DS_Store
