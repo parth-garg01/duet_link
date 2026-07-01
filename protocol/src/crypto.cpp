@@ -126,3 +126,56 @@ Sha256Digest Sha256(const std::uint8_t* data, std::size_t len) {
 Sha256Digest Sha256(const std::vector<std::uint8_t>& data) {
   return Sha256(data.data(), data.size());
 }
+
+Sha256Digest HmacSha256(const std::uint8_t* key, std::size_t key_len, const std::uint8_t* data,
+                        std::size_t data_len) {
+  constexpr std::size_t kBlock = 64;
+  std::uint8_t k[kBlock] = {};
+
+  if (key_len > kBlock) {
+    const Sha256Digest hashed = Sha256(key, key_len);
+    std::memcpy(k, hashed.data(), hashed.size());
+  } else if (key_len > 0) {
+    std::memcpy(k, key, key_len);
+  }
+
+  std::uint8_t ipad[kBlock];
+  std::uint8_t opad[kBlock];
+  for (std::size_t i = 0; i < kBlock; ++i) {
+    ipad[i] = static_cast<std::uint8_t>(k[i] ^ 0x36);
+    opad[i] = static_cast<std::uint8_t>(k[i] ^ 0x5c);
+  }
+
+  Sha256Context inner;
+  Sha256Update(inner, ipad, kBlock);
+  if (data != nullptr && data_len > 0) Sha256Update(inner, data, data_len);
+  const Sha256Digest inner_digest = Sha256Final(inner);
+
+  Sha256Context outer;
+  Sha256Update(outer, opad, kBlock);
+  Sha256Update(outer, inner_digest.data(), inner_digest.size());
+  const Sha256Digest result = Sha256Final(outer);
+
+  // The expanded key is secret material, so it does not outlive this call.
+  std::memset(k, 0, sizeof(k));
+  std::memset(ipad, 0, sizeof(ipad));
+  std::memset(opad, 0, sizeof(opad));
+  return result;
+}
+
+Sha256Digest HmacSha256(const std::vector<std::uint8_t>& key,
+                        const std::vector<std::uint8_t>& data) {
+  return HmacSha256(key.data(), key.size(), data.data(), data.size());
+}
+
+bool ConstantTimeEquals(const std::uint8_t* a, std::size_t a_len, const std::uint8_t* b,
+                        std::size_t b_len) {
+  if (a_len != b_len) return false;
+  std::uint8_t diff = 0;
+  for (std::size_t i = 0; i < a_len; ++i) diff |= static_cast<std::uint8_t>(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+bool ConstantTimeEquals(const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
+  return ConstantTimeEquals(a.data(), a.size(), b.data(), b.size());
+}
