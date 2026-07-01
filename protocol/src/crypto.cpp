@@ -179,3 +179,74 @@ bool ConstantTimeEquals(const std::uint8_t* a, std::size_t a_len, const std::uin
 bool ConstantTimeEquals(const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
   return ConstantTimeEquals(a.data(), a.size(), b.data(), b.size());
 }
+
+bool RandomBytes(std::uint8_t* out, std::size_t len) {
+  if (out == nullptr) return false;
+  if (len == 0) return true;
+
+#if defined(_WIN32)
+  // BCryptGenRandom with the system preferred RNG. Resolved dynamically so the
+  // binary links without the bcrypt import library.
+  using BCryptGenRandomFn = LONG(WINAPI*)(void*, unsigned char*, unsigned long, unsigned long);
+  static BCryptGenRandomFn gen_random = [] {
+    HMODULE m = LoadLibraryW(L"bcrypt.dll");
+    return m ? reinterpret_cast<BCryptGenRandomFn>(
+                   reinterpret_cast<void*>(GetProcAddress(m, "BCryptGenRandom")))
+             : nullptr;
+  }();
+  if (gen_random == nullptr) return false;
+  constexpr unsigned long kUseSystemPreferredRng = 0x00000002;
+  return gen_random(nullptr, out, static_cast<unsigned long>(len), kUseSystemPreferredRng) == 0;
+#else
+  std::ifstream urandom("/dev/urandom", std::ios::binary);
+  if (!urandom) return false;
+  urandom.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(len));
+  return urandom.gcount() == static_cast<std::streamsize>(len);
+#endif
+}
+
+std::vector<std::uint8_t> RandomBytes(std::size_t len) {
+  std::vector<std::uint8_t> out(len);
+  if (!RandomBytes(out.data(), len)) out.clear();
+  return out;
+}
+
+std::string GeneratePairingCode() {
+  // Rejection sampling keeps every code equally likely. A plain modulo would
+  // make low codes slightly more common, which is a small but pointless leak.
+  std::string code;
+  code.reserve(6);
+  while (code.size() < 6) {
+    std::uint8_t buf[16];
+    if (!RandomBytes(buf, sizeof(buf))) return std::string();
+    for (std::size_t i = 0; i < sizeof(buf) && code.size() < 6; ++i) {
+      if (buf[i] >= 250) continue;  // 250 = 25 * 10, the largest unbiased range
+      code.push_back(static_cast<char>('0' + (buf[i] % 10)));
+    }
+  }
+  return code;
+}
+
+std::string GenerateUuid() {
+  std::uint8_t b[16];
+  if (!RandomBytes(b, sizeof(b))) return std::string();
+  b[6] = static_cast<std::uint8_t>((b[6] & 0x0F) | 0x40);  // version 4
+  b[8] = static_cast<std::uint8_t>((b[8] & 0x3F) | 0x80);  // variant 1
+  char out[37];
+  std::snprintf(out, sizeof(out),
+                "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", b[0], b[1],
+                b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14],
+                b[15]);
+  return std::string(out);
+}
+
+std::vector<std::uint8_t> BuildAuthMessage(const std::vector<std::uint8_t>& nonce,
+                                           const std::string& device_id) {
+  std::vector<std::uint8_t> msg;
+  msg.reserve(nonce.size() + device_id.size());
+  msg.insert(msg.end(), nonce.begin(), nonce.end());
+  msg.insert(msg.end(), device_id.begin(), device_id.end());
+  return msg;
+}
+
+}  // namespace ipd::protocol
