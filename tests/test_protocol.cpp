@@ -580,4 +580,168 @@ IPD_TEST(ReassemblyRejectsWrongSessionToken) {
   IPD_EXPECT_EQ(reassembler.stats().frames_completed, 0ull);
 }
 
+IPD_TEST(ReassemblyAbandonsIncompleteFramesRatherThanGrowing) {
+  // Half of every frame is lost. The reassembler must give up on old frames
+  // instead of holding them forever, which is the requirement that a queue in
+  // this pipeline never grows without bound.
+  FrameReassembler reassembler(4);
+  FrameReassembler::CompletedFrame out;
+
+  for (std::uint32_t frame_id = 1; frame_id <= 50; ++frame_id) {
+    const auto frame = MakeFrame(8000, static_cast<std::uint8_t>(frame_id));
+    const auto datagrams =
+        FragmentFrame(0x5555, frame_id, frame_id * 16666, false, false, frame.data(), frame.size());
+    for (std::size_t i = 0; i < datagrams.size(); i += 2) {  // drop the odd ones
+      reassembler.Push(datagrams[i].data(), datagrams[i].size(), 0x5555, out);
+    }
+  }
+
+  IPD_EXPECT_TRUE(reassembler.pending_frames() <= 5);
+  IPD_EXPECT_TRUE(reassembler.stats().frames_abandoned > 0);
+  IPD_EXPECT_EQ(reassembler.stats().frames_completed, 0ull);
+}
+
+IPD_TEST(ReassemblyDropsFragmentsForAlreadyDeliveredFrames) {
+  const auto frame = MakeFrame(400, 1);
+  const auto first = FragmentFrame(0x6666, 10, 0, true, false, frame.data(), frame.size());
+  FrameReassembler reassembler;
+  FrameReassembler::CompletedFrame out;
+  IPD_EXPECT_TRUE(reassembler.Push(first[0].data(), first[0].size(), 0x6666, out));
+
+  // A fragment for an older frame turns up late.
+  const auto stale = FragmentFrame(0x6666, 9, 0, true, false, frame.data(), frame.size());
+  IPD_EXPECT_FALSE(reassembler.Push(stale[0].data(), stale[0].size(), 0x6666, out));
+  IPD_EXPECT_TRUE(reassembler.stats().fragments_duplicate > 0);
+}
+
+IPD_TEST(ReassemblyHandlesRandomGarbageWithoutCrashing) {
+  FrameReassembler reassembler;
+  FrameReassembler::CompletedFrame out;
+  std::vector<std::uint8_t> garbage(1500);
+  std::uint32_t state = 12345;
+  for (int iteration = 0; iteration < 2000; ++iteration) {
+    for (std::size_t i = 0; i < garbage.size(); ++i) {
+      state = state * 1103515245u + 12345u;
+      garbage[i] = static_cast<std::uint8_t>((state >> 16) & 0xFF);
+    }
+    const std::size_t len = 1 + (state % garbage.size());
+    reassembler.Push(garbage.data(), len, 0x7777, out);
+  }
+  IPD_EXPECT_TRUE(reassembler.stats().fragments_rejected > 0);
+  IPD_EXPECT_EQ(reassembler.stats().frames_completed, 0ull);
+}
+
+IPD_TEST(FragmentFrameRefusesFrameTooLargeToAddress) {
+  // More fragments than the header can index means the frame cannot be sent.
+  // Returning nothing is correct; silently truncating would corrupt the stream.
+  const std::size_t too_big =
+      static_cast<std::size_t>(kMaxFragmentsPerFrame + 1) * kMaxMediaPayloadBytes;
+  std::vector<std::uint8_t> huge(too_big, 0);
+  const auto datagrams = FragmentFrame(1, 1, 0, true, false, huge.data(), huge.size());
+  IPD_EXPECT_TRUE(datagrams.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Crypto
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string ToHex(const Sha256Digest& d) {
+  static const char* hex = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (std::uint8_t b : d) {
+    out.push_back(hex[b >> 4]);
+    out.push_back(hex[b & 0x0F]);
+  }
+  return out;
+}
+
+}  // namespace
+
+IPD_TEST(Sha256MatchesKnownVectors) {
+  // FIPS 180-2 test vectors.
+  const auto empty = Sha256(nullptr, 0);
+  IPD_EXPECT_STREQ(ToHex(empty),
+                   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+  const std::string abc = "abc";
+  const auto abc_digest = Sha256(reinterpret_cast<const std::uint8_t*>(abc.data()), abc.size());
+  IPD_EXPECT_STREQ(ToHex(abc_digest),
+                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+  const std::string long_input =
+      "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+  const auto long_digest =
+      Sha256(reinterpret_cast<const std::uint8_t*>(long_input.data()), long_input.size());
+  IPD_EXPECT_STREQ(ToHex(long_digest),
+                   "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+}
+
+IPD_TEST(Sha256HandlesMultiBlockInput) {
+  // One million 'a' characters, the third FIPS vector. This exercises the
+  // block boundary and the 64 bit length field together.
+  std::vector<std::uint8_t> million(1000000, 'a');
+  const auto digest = Sha256(million.data(), million.size());
+  IPD_EXPECT_STREQ(ToHex(digest),
+                   "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+IPD_TEST(HmacSha256MatchesRfc4231Vectors) {
+  // RFC 4231 test case 1.
+  const std::vector<std::uint8_t> key(20, 0x0b);
+  const std::string data = "Hi There";
+  const auto mac = HmacSha256(key.data(), key.size(),
+                              reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
+  IPD_EXPECT_STREQ(ToHex(mac),
+                   "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+}
+
+IPD_TEST(HmacSha256HandlesKeyLongerThanBlockSize) {
+  // RFC 4231 test case 6: a 131 byte key, which HMAC must hash down first.
+  const std::vector<std::uint8_t> key(131, 0xaa);
+  const std::string data = "Test Using Larger Than Block-Size Key - Hash Key First";
+  const auto mac = HmacSha256(key.data(), key.size(),
+                              reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
+  IPD_EXPECT_STREQ(ToHex(mac),
+                   "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
+IPD_TEST(ConstantTimeEqualsBehavesLikeEquality) {
+  const std::vector<std::uint8_t> a = {1, 2, 3, 4};
+  const std::vector<std::uint8_t> b = {1, 2, 3, 4};
+  const std::vector<std::uint8_t> c = {1, 2, 3, 5};
+  const std::vector<std::uint8_t> shorter = {1, 2, 3};
+  IPD_EXPECT_TRUE(ConstantTimeEquals(a, b));
+  IPD_EXPECT_FALSE(ConstantTimeEquals(a, c));
+  IPD_EXPECT_FALSE(ConstantTimeEquals(a, shorter));
+}
+
+IPD_TEST(AuthMessageBindsNonceAndDeviceId) {
+  const std::vector<std::uint8_t> nonce = {1, 2, 3, 4};
+  const auto message_a = BuildAuthMessage(nonce, "device-a");
+  const auto message_b = BuildAuthMessage(nonce, "device-b");
+  // Two devices answering the same challenge must not produce the same MAC,
+  // otherwise one paired device could replay another device's response.
+  IPD_EXPECT_FALSE(message_a == message_b);
+}
+
+IPD_TEST(PairingCodeIsSixDigits) {
+  const std::string code = GeneratePairingCode();
+  if (code.empty()) return;  // no system RNG available on this host
+  IPD_EXPECT_EQ(code.size(), std::size_t{6});
+  for (char c : code) IPD_EXPECT_TRUE(c >= '0' && c <= '9');
+}
+
+IPD_TEST(GeneratedUuidsAreWellFormedAndDistinct) {
+  const std::string a = GenerateUuid();
+  const std::string b = GenerateUuid();
+  if (a.empty()) return;  // no system RNG available on this host
+  IPD_EXPECT_EQ(a.size(), std::size_t{36});
+  IPD_EXPECT_EQ(a[14], '4');  // version nibble
+  IPD_EXPECT_TRUE(a[19] == '8' || a[19] == '9' || a[19] == 'a' || a[19] == 'b');
+  IPD_EXPECT_TRUE(a != b);
+}
+
 IPD_TEST_MAIN("protocol")
