@@ -470,4 +470,114 @@ IPD_TEST(MediaHeaderRejectsFragmentIndexBeyondCount) {
   IPD_EXPECT_FALSE(MediaHeader::Decode(datagram.data(), datagram.size(), out));
 }
 
+IPD_TEST(MediaHeaderRejectsZeroFragmentCount) {
+  MediaHeader h;
+  h.type = MediaType::kVideoFragment;
+  h.fragment_count = 0;
+  std::vector<std::uint8_t> datagram(kMediaHeaderBytes);
+  h.Encode(datagram.data());
+
+  MediaHeader out;
+  IPD_EXPECT_FALSE(MediaHeader::Decode(datagram.data(), datagram.size(), out));
+}
+
+IPD_TEST(MediaHeaderRejectsShortDatagram) {
+  const std::vector<std::uint8_t> datagram(kMediaHeaderBytes - 1, 0);
+  MediaHeader out;
+  IPD_EXPECT_FALSE(MediaHeader::Decode(datagram.data(), datagram.size(), out));
+  IPD_EXPECT_FALSE(MediaHeader::Decode(nullptr, 0, out));
+}
+
+// ---------------------------------------------------------------------------
+// Fragmentation and reassembly
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<std::uint8_t> MakeFrame(std::size_t size, std::uint8_t seed) {
+  std::vector<std::uint8_t> data(size);
+  for (std::size_t i = 0; i < size; ++i) {
+    data[i] = static_cast<std::uint8_t>((i * 31 + seed) & 0xFF);
+  }
+  return data;
+}
+
+}  // namespace
+
+IPD_TEST(FragmentAndReassembleSmallFrame) {
+  const auto frame = MakeFrame(500, 1);
+  const auto datagrams = FragmentFrame(0x1111, 1, 42, true, true, frame.data(), frame.size());
+  IPD_EXPECT_EQ(datagrams.size(), std::size_t{1});
+
+  FrameReassembler reassembler;
+  FrameReassembler::CompletedFrame out;
+  IPD_EXPECT_TRUE(reassembler.Push(datagrams[0].data(), datagrams[0].size(), 0x1111, out));
+  IPD_EXPECT_EQ(out.frame_id, 1u);
+  IPD_EXPECT_EQ(out.capture_us, 42ull);
+  IPD_EXPECT_TRUE(out.keyframe);
+  IPD_EXPECT_TRUE(out.data == frame);
+}
+
+IPD_TEST(FragmentAndReassembleLargeFrame) {
+  const auto frame = MakeFrame(100000, 7);
+  const auto datagrams = FragmentFrame(0x2222, 9, 1000, false, false, frame.data(), frame.size());
+  IPD_EXPECT_TRUE(datagrams.size() > 1);
+
+  FrameReassembler reassembler;
+  FrameReassembler::CompletedFrame out;
+  bool completed = false;
+  for (const auto& d : datagrams) {
+    if (reassembler.Push(d.data(), d.size(), 0x2222, out)) completed = true;
+  }
+  IPD_EXPECT_TRUE(completed);
+  IPD_EXPECT_TRUE(out.data == frame);
+  IPD_EXPECT_EQ(reassembler.stats().frames_completed, 1ull);
+  IPD_EXPECT_EQ(reassembler.pending_frames(), std::size_t{0});
+}
+
+IPD_TEST(ReassemblyToleratesOutOfOrderFragments) {
+  const auto frame = MakeFrame(10000, 3);
+  auto datagrams = FragmentFrame(0x3333, 5, 0, true, false, frame.data(), frame.size());
+  // Reverse arrival order, which UDP is entirely allowed to do.
+  std::reverse(datagrams.begin(), datagrams.end());
+
+  FrameReassembler reassembler;
+  FrameReassembler::CompletedFrame out;
+  bool completed = false;
+  for (const auto& d : datagrams) {
+    if (reassembler.Push(d.data(), d.size(), 0x3333, out)) completed = true;
+  }
+  IPD_EXPECT_TRUE(completed);
+  IPD_EXPECT_TRUE(out.data == frame);
+}
+
+IPD_TEST(ReassemblyIgnoresDuplicateFragments) {
+  const auto frame = MakeFrame(5000, 2);
+  const auto datagrams = FragmentFrame(0x4444, 1, 0, true, false, frame.data(), frame.size());
+
+  FrameReassembler reassembler;
+  FrameReassembler::CompletedFrame out;
+  bool completed = false;
+  for (const auto& d : datagrams) {
+    reassembler.Push(d.data(), d.size(), 0x4444, out);        // first copy
+    if (reassembler.Push(d.data(), d.size(), 0x4444, out)) {  // duplicate
+      completed = true;
+    }
+  }
+  IPD_EXPECT_TRUE(completed || reassembler.stats().frames_completed == 1);
+  IPD_EXPECT_TRUE(reassembler.stats().fragments_duplicate > 0);
+}
+
+IPD_TEST(ReassemblyRejectsWrongSessionToken) {
+  const auto frame = MakeFrame(300, 1);
+  const auto datagrams = FragmentFrame(0xAAAA, 1, 0, true, false, frame.data(), frame.size());
+
+  FrameReassembler reassembler;
+  FrameReassembler::CompletedFrame out;
+  // Traffic from a different session, or from another host entirely.
+  IPD_EXPECT_FALSE(reassembler.Push(datagrams[0].data(), datagrams[0].size(), 0xBBBB, out));
+  IPD_EXPECT_EQ(reassembler.stats().fragments_rejected, 1ull);
+  IPD_EXPECT_EQ(reassembler.stats().frames_completed, 0ull);
+}
+
 IPD_TEST_MAIN("protocol")
