@@ -1,0 +1,50 @@
+# Build output
+build/
+build-*/
+out/
+bin/
+lib/
+obj/
+*.o
+*.obj
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.a
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+compile_commands.json
+
+# Visual Studio and the WDK
+.vs/
+*.user
+*.suo
+*.vcxproj.user
+*.aps
+*.sdf
+*.opendb
+Debug/
+Release/
+x64/
+ARM64/
+
+# Driver build output
+*.cat
+*.sys
+*.inf.bak
+DriverPackage/
+
+# Xcode
+ipad/**/xcuserdata/
+ipad/**/*.xcworkspace/xcuserdata/
+ipad/**/DerivedData/
+ipad/build/
+*.xcuserstate
