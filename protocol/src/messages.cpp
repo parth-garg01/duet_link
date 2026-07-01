@@ -135,3 +135,127 @@ std::vector<std::uint8_t> BuildControlFrame(ControlType type, std::uint32_t sequ
   frame.insert(frame.end(), payload.begin(), payload.end());
   return frame;
 }
+
+// ---------------------------------------------------------------------------
+// HELLO
+// ---------------------------------------------------------------------------
+
+void HelloMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U16(protocol_version);
+  w.String(device_id);
+  w.String(device_name);
+  w.String(os_version);
+  w.String(app_version);
+}
+
+bool HelloMessage::Decode(ByteReader& r, HelloMessage& out) {
+  out.protocol_version = r.U16();
+  out.device_id = r.String(kMaxStringBytes);
+  out.device_name = r.String(kMaxStringBytes);
+  out.os_version = r.String(kMaxStringBytes);
+  out.app_version = r.String(kMaxStringBytes);
+  if (!r.ok()) return false;
+  // A device with no identity cannot be paired or remembered.
+  if (out.device_id.empty()) return false;
+  return true;
+}
+
+void HelloAckMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U16(protocol_version);
+  w.String(session_id);
+  w.String(host_name);
+  w.String(host_version);
+  w.U8(pairing_required ? 1 : 0);
+}
+
+bool HelloAckMessage::Decode(ByteReader& r, HelloAckMessage& out) {
+  out.protocol_version = r.U16();
+  out.session_id = r.String(kMaxStringBytes);
+  out.host_name = r.String(kMaxStringBytes);
+  out.host_version = r.String(kMaxStringBytes);
+  out.pairing_required = r.U8() != 0;
+  return r.ok() && !out.session_id.empty();
+}
+
+// ---------------------------------------------------------------------------
+// CAPABILITIES
+// ---------------------------------------------------------------------------
+
+void CapabilitiesMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U32(static_cast<std::uint32_t>(supported_modes.size()));
+  for (const auto& m : supported_modes) WriteMode(w, m);
+  w.U32(static_cast<std::uint32_t>(supported_codecs.size()));
+  for (const auto c : supported_codecs) w.U16(static_cast<std::uint16_t>(c));
+  w.F32(scale_factor);
+  w.U32(max_bitrate_kbps);
+  w.U8(supports_hardware_decode ? 1 : 0);
+  w.U8(supports_touch ? 1 : 0);
+  w.U8(supports_pencil ? 1 : 0);
+}
+
+bool CapabilitiesMessage::Decode(ByteReader& r, CapabilitiesMessage& out) {
+  const std::uint32_t mode_count = r.Count(kMaxArrayElements);
+  if (!r.ok()) return false;
+  out.supported_modes.clear();
+  out.supported_modes.reserve(mode_count);
+  for (std::uint32_t i = 0; i < mode_count; ++i) {
+    DisplayMode m;
+    if (!ReadMode(r, m)) return false;
+    out.supported_modes.push_back(m);
+  }
+  const std::uint32_t codec_count = r.Count(kMaxArrayElements);
+  if (!r.ok()) return false;
+  out.supported_codecs.clear();
+  out.supported_codecs.reserve(codec_count);
+  for (std::uint32_t i = 0; i < codec_count; ++i) {
+    const std::uint16_t raw = r.U16();
+    if (!r.ok()) return false;
+    if (!IsKnownCodec(raw)) return false;
+    out.supported_codecs.push_back(static_cast<CodecId>(raw));
+  }
+  out.scale_factor = r.F32();
+  out.max_bitrate_kbps = r.U32();
+  out.supports_hardware_decode = r.U8() != 0;
+  out.supports_touch = r.U8() != 0;
+  out.supports_pencil = r.U8() != 0;
+  if (!r.ok()) return false;
+  if (!(out.scale_factor >= 0.5f && out.scale_factor <= 4.0f)) return false;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Pairing and authentication
+// ---------------------------------------------------------------------------
+
+void PairRequestMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.String(device_id);
+  w.String(pairing_code);
+}
+
+bool PairRequestMessage::Decode(ByteReader& r, PairRequestMessage& out) {
+  out.device_id = r.String(kMaxStringBytes);
+  out.pairing_code = r.String(32);
+  return r.ok() && !out.device_id.empty() && !out.pairing_code.empty();
+}
+
+void PairResultMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U8(accepted ? 1 : 0);
+  w.U16(static_cast<std::uint16_t>(reason));
+  w.Blob(device_secret);
+  w.String(message);
+}
+
+bool PairResultMessage::Decode(ByteReader& r, PairResultMessage& out) {
+  out.accepted = r.U8() != 0;
+  const std::uint16_t raw_reason = r.U16();
+  out.device_secret = r.Blob(64);
+  out.message = r.String(kMaxStringBytes);
+  if (!r.ok() || !IsKnownReason(raw_reason)) return false;
+  out.reason = static_cast<DisconnectReason>(raw_reason);
+  return true;
+}
