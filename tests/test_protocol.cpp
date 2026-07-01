@@ -124,4 +124,99 @@ IPD_TEST(ControlHeaderRejectsBadMagic) {
   IPD_EXPECT_FALSE(ControlHeader::Decode(buffer.data(), buffer.size()).has_value());
 }
 
+IPD_TEST(ControlHeaderRejectsUnsupportedVersion) {
+  ControlHeader h;
+  h.version = 9999;
+  h.type = ControlType::kPing;
+  std::vector<std::uint8_t> buffer;
+  h.Encode(buffer);
+  IPD_EXPECT_FALSE(ControlHeader::Decode(buffer.data(), buffer.size()).has_value());
+}
+
+IPD_TEST(ControlHeaderRejectsUnknownType) {
+  std::vector<std::uint8_t> buffer;
+  ByteWriter w(buffer);
+  w.U32(kControlMagic);
+  w.U16(kProtocolVersion);
+  w.U16(60000);  // no such message
+  w.U32(0);
+  w.U32(0);
+  IPD_EXPECT_FALSE(ControlHeader::Decode(buffer.data(), buffer.size()).has_value());
+}
+
+IPD_TEST(ControlHeaderRejectsOversizedPayloadDeclaration) {
+  // The header is where an attacker would try to make the server reserve
+  // hundreds of megabytes before a single payload byte has been received.
+  std::vector<std::uint8_t> buffer;
+  ByteWriter w(buffer);
+  w.U32(kControlMagic);
+  w.U16(kProtocolVersion);
+  w.U16(static_cast<std::uint16_t>(ControlType::kHello));
+  w.U32(0x7FFFFFFFu);
+  w.U32(0);
+  IPD_EXPECT_FALSE(ControlHeader::Decode(buffer.data(), buffer.size()).has_value());
+}
+
+IPD_TEST(ControlHeaderRejectsShortBuffer) {
+  const std::vector<std::uint8_t> buffer(kControlHeaderBytes - 1, 0);
+  IPD_EXPECT_FALSE(ControlHeader::Decode(buffer.data(), buffer.size()).has_value());
+  IPD_EXPECT_FALSE(ControlHeader::Decode(nullptr, 0).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Message payloads
+// ---------------------------------------------------------------------------
+
+IPD_TEST(HelloRoundTrip) {
+  HelloMessage in;
+  in.device_id = "9E1C7C36-2C41-4A1E-9F5F-2B6D4C7E0A11";
+  in.device_name = "Parth iPad Pro";
+  in.os_version = "iPadOS 18.2";
+  in.app_version = "0.1.0";
+
+  std::vector<std::uint8_t> payload;
+  in.Encode(payload);
+
+  ByteReader r(payload);
+  HelloMessage out;
+  IPD_EXPECT_TRUE(HelloMessage::Decode(r, out));
+  IPD_EXPECT_STREQ(out.device_id, in.device_id);
+  IPD_EXPECT_STREQ(out.device_name, in.device_name);
+  IPD_EXPECT_EQ(out.protocol_version, kProtocolVersion);
+}
+
+IPD_TEST(HelloRejectsEmptyDeviceId) {
+  HelloMessage in;
+  in.device_id = "";
+  in.device_name = "anonymous";
+  std::vector<std::uint8_t> payload;
+  in.Encode(payload);
+
+  ByteReader r(payload);
+  HelloMessage out;
+  IPD_EXPECT_FALSE(HelloMessage::Decode(r, out));
+}
+
+IPD_TEST(CapabilitiesRoundTrip) {
+  CapabilitiesMessage in;
+  in.supported_modes = {{1920, 1080, 60}, {2560, 1440, 60}};
+  in.supported_codecs = {CodecId::kH264, CodecId::kHevc};
+  in.scale_factor = 2.0f;
+  in.max_bitrate_kbps = 60000;
+  in.supports_hardware_decode = true;
+  in.supports_touch = true;
+
+  std::vector<std::uint8_t> payload;
+  in.Encode(payload);
+
+  ByteReader r(payload);
+  CapabilitiesMessage out;
+  IPD_EXPECT_TRUE(CapabilitiesMessage::Decode(r, out));
+  IPD_EXPECT_EQ(out.supported_modes.size(), std::size_t{2});
+  IPD_EXPECT_EQ(out.supported_modes[1].width, 2560u);
+  IPD_EXPECT_EQ(out.supported_codecs.size(), std::size_t{2});
+  IPD_EXPECT_TRUE(out.supports_hardware_decode);
+  IPD_EXPECT_FALSE(out.supports_pencil);
+}
+
 IPD_TEST_MAIN("protocol")
