@@ -28,3 +28,8 @@ inline int& FailureCount() {
   static int failures = 0;
   return failures;
 }
+
+inline const char*& CurrentTest() {
+  static const char* name = "";
+  return name;
+}
