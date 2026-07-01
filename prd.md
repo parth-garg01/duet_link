@@ -368,3 +368,286 @@ Both Windows and iPad projects build successfully.
 ---
 
 # Phase 1 — Windows Application Skeleton
+
+### Objective
+
+Build the Windows controller without virtual display functionality.
+
+### Deliverables
+
+- Windows application.
+- System tray/background mode.
+- Logging.
+- Configuration.
+- Local network listener.
+- Session state machine.
+
+### Session states
+
+```text
+DISCONNECTED
+    ↓
+DISCOVERING
+    ↓
+CONNECTING
+    ↓
+AUTHENTICATING
+    ↓
+CONNECTED
+    ↓
+STREAMING
+    ↓
+DISCONNECTING
+```
+
+### Exit criteria
+
+Windows application can run continuously and maintain a clean session state.
+
+---
+
+# Phase 2 — iPad Application Skeleton
+
+### Objective
+
+Create the native iPad application.
+
+### Deliverables
+
+- SwiftUI application.
+- Connection screen.
+- Device discovery.
+- Connection status.
+- Settings screen.
+- Diagnostics screen.
+
+Example:
+
+```text
+┌──────────────────────────┐
+│ iPadDisplay              │
+│                          │
+│ Windows Laptop           │
+│ ● Connected              │
+│                          │
+│ 60 FPS                   │
+│ 18 ms                    │
+│ 42 Mbps                  │
+│                          │
+│ [ Disconnect ]           │
+└──────────────────────────┘
+```
+
+### Exit criteria
+
+iPad can discover and establish a basic control connection to Windows.
+
+---
+
+# Phase 3 — Local Discovery and Pairing
+
+### Objective
+
+Make connection automatic and reliable.
+
+### Preferred mechanism
+
+Bonjour/mDNS.
+
+### Requirements
+
+- Windows advertises service.
+- iPad discovers service.
+- User confirms pairing.
+- Session is authenticated.
+- Connection timeout is handled.
+- Reconnection is supported.
+
+### Sanity checks
+
+Test:
+
+- Same Wi-Fi.
+- Laptop hotspot.
+- No internet.
+- Wrong device.
+- Device disappears.
+- Wi-Fi temporarily disconnects.
+- iPad app backgrounds.
+- iPad app terminates.
+
+### Exit criteria
+
+A stable local control connection exists without internet access.
+
+---
+
+# Phase 4 — Windows Virtual Display
+
+### Objective
+
+Create the actual Windows secondary monitor.
+
+This is the most technically important phase.
+
+### Technology
+
+Windows Indirect Display Driver / IddCx.
+
+### Requirements
+
+- Create virtual display.
+- Advertise supported resolutions.
+- Advertise supported refresh rates.
+- Start display when session begins.
+- Stop display when session ends.
+- Handle display mode changes.
+- Handle orientation.
+- Handle disconnect.
+
+### Initial target modes
+
+Start conservatively:
+
+```text
+1920 × 1080 @ 60 Hz
+2560 × 1440 @ 60 Hz
+```
+
+Then evaluate higher native iPad resolutions.
+
+### Exit criteria
+
+Windows Display Settings recognizes the virtual monitor.
+
+A test application can be dragged onto it even before streaming is implemented.
+
+---
+
+# Phase 5 — Frame Acquisition
+
+### Objective
+
+Capture frames generated for the virtual display.
+
+### Requirements
+
+- GPU-aware frame acquisition.
+- Avoid unnecessary CPU copies.
+- Avoid blocking the Windows rendering path.
+- Maintain frame timestamps.
+- Detect dropped frames.
+- Maintain bounded buffers.
+
+### Critical principle
+
+Never allow the capture queue to grow indefinitely.
+
+Preferred behavior:
+
+```text
+NEW FRAME
+   ↓
+Replace stale frame
+```
+
+rather than:
+
+```text
+Frame 1
+Frame 2
+Frame 3
+...
+Frame 500
+```
+
+The system prioritizes current frames.
+
+### Exit criteria
+
+Frames from the virtual display can be measured and inspected independently of networking.
+
+---
+
+# Phase 6 — Hardware Encoding
+
+### Objective
+
+Encode the display efficiently.
+
+### Initial codec
+
+**H.264**
+
+Reason:
+- Broad hardware support.
+- Good iPad support.
+- Easier MVP.
+
+### Future codec
+
+**H.265/HEVC**
+
+Potentially lower bandwidth at similar quality.
+
+### Requirements
+
+- Hardware encoder where available.
+- Configurable bitrate.
+- Low-latency encoding mode.
+- Keyframe support.
+- Frame timestamps.
+- Adaptive bitrate capability.
+
+### Exit criteria
+
+Windows can encode the virtual display continuously without unacceptable CPU usage.
+
+---
+
+# Phase 7 — iPad Hardware Decoding
+
+### Objective
+
+Decode the Windows stream efficiently.
+
+### Technology
+
+VideoToolbox.
+
+### Requirements
+
+- H.264 decoding.
+- Hardware acceleration.
+- Frame timestamp handling.
+- Decoder recovery after packet loss.
+- Keyframe request handling.
+
+### Exit criteria
+
+iPad can display a synthetic test stream at 60 FPS.
+
+---
+
+# Phase 8 — Metal Rendering
+
+### Objective
+
+Render decoded frames directly to the iPad display.
+
+### Technology
+
+Metal.
+
+### Requirements
+
+- Full-screen rendering.
+- Correct aspect ratio.
+- Retina/high-DPI support.
+- Landscape/portrait support.
+- Frame pacing.
+- No unnecessary copies.
+
+### Exit criteria
+
+A Windows-generated test stream appears smoothly on the iPad.
