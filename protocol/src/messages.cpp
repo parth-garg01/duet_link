@@ -353,3 +353,117 @@ bool DisplayConfigAckMessage::Decode(ByteReader& r, DisplayConfigAckMessage& out
   out.codec = static_cast<CodecId>(raw_codec);
   return true;
 }
+
+void StreamParametersMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  WriteMode(w, mode);
+  w.U16(static_cast<std::uint16_t>(codec));
+  w.U32(bitrate_kbps);
+  w.U32(keyframe_interval_frames);
+  w.U64(base_timestamp_us);
+}
+
+bool StreamParametersMessage::Decode(ByteReader& r, StreamParametersMessage& out) {
+  if (!ReadMode(r, out.mode)) return false;
+  const std::uint16_t raw_codec = r.U16();
+  out.bitrate_kbps = r.U32();
+  out.keyframe_interval_frames = r.U32();
+  out.base_timestamp_us = r.U64();
+  if (!r.ok() || !IsKnownCodec(raw_codec)) return false;
+  out.codec = static_cast<CodecId>(raw_codec);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Liveness
+// ---------------------------------------------------------------------------
+
+void PingMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U64(sent_us);
+  w.U32(sequence);
+}
+
+bool PingMessage::Decode(ByteReader& r, PingMessage& out) {
+  out.sent_us = r.U64();
+  out.sequence = r.U32();
+  return r.ok();
+}
+
+void PongMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U64(original_sent_us);
+  w.U64(replied_us);
+  w.U32(sequence);
+}
+
+bool PongMessage::Decode(ByteReader& r, PongMessage& out) {
+  out.original_sent_us = r.U64();
+  out.replied_us = r.U64();
+  out.sequence = r.U32();
+  return r.ok();
+}
+
+void DisconnectMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U16(static_cast<std::uint16_t>(reason));
+  w.String(detail);
+}
+
+bool DisconnectMessage::Decode(ByteReader& r, DisconnectMessage& out) {
+  const std::uint16_t raw_reason = r.U16();
+  out.detail = r.String(kMaxStringBytes);
+  if (!r.ok() || !IsKnownReason(raw_reason)) return false;
+  out.reason = static_cast<DisconnectReason>(raw_reason);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry
+// ---------------------------------------------------------------------------
+
+void TelemetryReportMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.F32(decoded_fps);
+  w.F32(rendered_fps);
+  w.F32(decode_ms);
+  w.F32(render_ms);
+  w.F32(rtt_ms);
+  w.U32(frames_received);
+  w.U32(frames_dropped);
+  w.U32(frames_incomplete);
+  w.U32(packets_lost);
+  w.U32(jitter_us);
+  w.U32(bytes_received_per_second);
+  w.U32(queue_depth);
+}
+
+bool TelemetryReportMessage::Decode(ByteReader& r, TelemetryReportMessage& out) {
+  out.decoded_fps = r.F32();
+  out.rendered_fps = r.F32();
+  out.decode_ms = r.F32();
+  out.render_ms = r.F32();
+  out.rtt_ms = r.F32();
+  out.frames_received = r.U32();
+  out.frames_dropped = r.U32();
+  out.frames_incomplete = r.U32();
+  out.packets_lost = r.U32();
+  out.jitter_us = r.U32();
+  out.bytes_received_per_second = r.U32();
+  out.queue_depth = r.U32();
+  return r.ok();
+}
+
+void KeyframeRequestMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U32(last_good_frame_id);
+  w.U16(reason);
+}
+
+bool KeyframeRequestMessage::Decode(ByteReader& r, KeyframeRequestMessage& out) {
+  out.last_good_frame_id = r.U32();
+  out.reason = r.U16();
+  return r.ok();
+}
+
+}  // namespace ipd::protocol
