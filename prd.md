@@ -1032,3 +1032,362 @@ Check your local network and try again.
 The application should detect whether required local network access is blocked.
 
 The installer/setup flow should clearly explain any required Windows Firewall rule.
+
+The product should not silently request broad unnecessary network permissions.
+
+---
+
+# 14. Performance Budgets
+
+Initial targets:
+
+| Metric | Target |
+|---|---:|
+| Refresh rate | 60 FPS |
+| End-to-end latency | <30 ms |
+| Stretch latency | <20 ms |
+| Display startup | <5 sec |
+| Reconnection | <5 sec |
+| CPU usage | As low as practical |
+| Memory growth | No continuous growth |
+| Network | LAN only |
+| Internet | Not required |
+
+These are engineering targets, not guarantees across every hardware configuration.
+
+---
+
+# 15. Testing Strategy
+
+## Unit tests
+
+Test:
+
+- Protocol serialization.
+- Protocol parsing.
+- Session state machine.
+- Packet validation.
+- Configuration.
+- Display configuration.
+- Connection state.
+
+## Integration tests
+
+Test:
+
+```text
+Windows Controller
+       ↕
+Virtual Display
+       ↕
+Encoder
+       ↕
+Transport
+       ↕
+iPad Decoder
+       ↕
+Metal Renderer
+```
+
+## Stress tests
+
+- Reconnect repeatedly.
+- Change resolution repeatedly.
+- Disconnect Wi-Fi.
+- Kill applications.
+- Sleep/wake Windows.
+- Run for multiple hours.
+- Generate high-motion display content.
+
+---
+
+# 16. GitHub Development History Requirement
+
+The repository history should reflect a **realistic one-week development sprint from July 1, 2026 through July 7, 2026**.
+
+Important: commit timestamps should only represent genuine development work performed in the repository. Do not fabricate historical work or use backdated commits to misrepresent when development occurred.
+
+For an authentic one-week sprint, use normal commits distributed across the seven days according to actual work, with meaningful incremental changes rather than artificial commit inflation.
+
+Recommended development progression:
+
+### July 1
+
+Foundation:
+
+- Repository setup
+- README
+- Architecture
+- Build system
+- Protocol skeleton
+- Windows app skeleton
+- iPad app skeleton
+
+### July 2
+
+Connection:
+
+- Local discovery
+- Bonjour/mDNS
+- Pairing
+- Session state machine
+- Logging
+- Diagnostics
+
+### July 3
+
+Virtual display:
+
+- IddCx research
+- Driver skeleton
+- Display configuration
+- Virtual monitor lifecycle
+
+### July 4
+
+Streaming:
+
+- Frame acquisition
+- Encoder abstraction
+- H.264 pipeline
+- Transport
+- Packet handling
+
+### July 5
+
+iPad rendering:
+
+- VideoToolbox
+- Metal renderer
+- Frame synchronization
+- End-to-end stream
+
+### July 6
+
+Integration:
+
+- Automatic connect/disconnect
+- Display lifecycle
+- Reconnection
+- Performance measurements
+- Error handling
+
+### July 7
+
+Hardening:
+
+- Sanity tests
+- Stress tests
+- Documentation
+- Diagnostics
+- Cleanup
+- MVP stabilization
+
+Commit messages should be specific and reflect the actual change, for example:
+
+```text
+feat(windows): add session controller skeleton
+feat(protocol): define versioned handshake messages
+feat(ipad): add Bonjour device discovery
+feat(driver): initialize virtual display device
+feat(stream): add H264 encoder abstraction
+feat(ipad): add VideoToolbox decoder
+feat(renderer): render decoded frames with Metal
+fix(session): clean up virtual display on disconnect
+test(protocol): validate malformed packet handling
+docs: document local network architecture
+perf(stream): reduce frame queue depth
+```
+
+Avoid meaningless commit messages such as:
+
+```text
+update
+changes
+final
+final2
+working
+fix
+stuff
+```
+
+---
+
+# 17. AI Coding Agent Rules
+
+The AI coding agent working on this repository must follow these rules.
+
+## Rule 1 — Do not skip architecture
+
+Before implementing a major subsystem, inspect the existing architecture and understand the interfaces.
+
+## Rule 2 — Do not replace native components unnecessarily
+
+Do not replace:
+
+- IddCx with screen scraping.
+- Metal with a web view.
+- VideoToolbox with software decoding without justification.
+- Hardware encoding with CPU encoding when hardware acceleration is available.
+
+## Rule 3 — Never fake functionality
+
+Do not claim that a virtual display exists if Windows has not actually registered one.
+
+Do not simulate a second monitor by simply displaying a screenshot.
+
+## Rule 4 — Keep components modular
+
+The following should have clear interfaces:
+
+```text
+Display
+Capture
+Encoder
+Transport
+Decoder
+Renderer
+Input
+Session
+Protocol
+```
+
+## Rule 5 — Test every milestone
+
+After implementing each major phase:
+
+1. Build.
+2. Run available tests.
+3. Perform the phase's sanity checks.
+4. Fix regressions.
+5. Document the result.
+
+## Rule 6 — Do not silently weaken requirements
+
+If a requirement cannot be implemented as originally designed:
+
+1. Identify the limitation.
+2. Explain why.
+3. Propose alternatives.
+4. Implement the closest technically correct solution.
+
+## Rule 7 — Measure performance
+
+Never claim:
+
+```text
+low latency
+high FPS
+efficient
+```
+
+without instrumentation.
+
+Add telemetry before optimization.
+
+## Rule 8 — Preserve clean Git history
+
+Commit logical, complete changes.
+
+Do not combine unrelated subsystems into one enormous commit.
+
+Do not generate fake historical commits or manipulate timestamps to create a misleading contribution graph.
+
+---
+
+# 18. Definition of Done
+
+The project reaches MVP when:
+
+- [ ] Windows application builds.
+- [ ] iPad application builds.
+- [ ] Devices discover each other locally.
+- [ ] Pairing works.
+- [ ] Windows virtual display is created.
+- [ ] Windows Display Settings recognizes Display 2.
+- [ ] Display frames are captured.
+- [ ] H.264 hardware encoding works where supported.
+- [ ] Local transport works without internet.
+- [ ] iPad hardware decoding works.
+- [ ] Metal renders the display.
+- [ ] 60 FPS is achievable on supported hardware.
+- [ ] End-to-end latency is measurable.
+- [ ] Target latency is documented with actual measurements.
+- [ ] Closing iPad app removes virtual display.
+- [ ] Reconnecting restores display.
+- [ ] 30+ minute stability test passes.
+- [ ] No obvious memory/resource leak.
+- [ ] Diagnostics are available.
+- [ ] Installation and cleanup are documented.
+- [ ] Architecture documentation is complete.
+
+---
+
+# 19. Future Roadmap
+
+After MVP:
+
+### v1.1
+
+- Touch
+- Mouse
+- Better adaptive bitrate
+- Better device pairing
+- Improved diagnostics
+
+### v1.2
+
+- Apple Pencil
+- HEVC
+- 120 Hz investigation
+- Better high-resolution support
+
+### v2
+
+- USB transport investigation
+- Multiple iPads
+- Multi-display support
+- Advanced color management
+- HDR investigation
+
+---
+
+# 20. Final Engineering Principle
+
+The project must be treated as a **display transport system**, not a remote-desktop application.
+
+The correct mental model is:
+
+```text
+Windows
+   │
+   │ "I have another monitor."
+   ▼
+Virtual Display
+   │
+   │ pixels
+   ▼
+Encoder
+   │
+   │ compressed frames
+   ▼
+Local Network
+   │
+   ▼
+iPad
+   │
+   ▼
+Decoder
+   │
+   ▼
+Metal
+   │
+   ▼
+Physical iPad Display
+```
+
+The iPad is the physical endpoint of a Windows virtual display.
+
+The primary engineering priorities are:
+
+**Correctness → Stability → Latency → FPS → Resolution → Advanced input features.**
