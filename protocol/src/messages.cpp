@@ -259,3 +259,97 @@ bool PairResultMessage::Decode(ByteReader& r, PairResultMessage& out) {
   out.reason = static_cast<DisconnectReason>(raw_reason);
   return true;
 }
+
+void AuthChallengeMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.Blob(nonce);
+}
+
+bool AuthChallengeMessage::Decode(ByteReader& r, AuthChallengeMessage& out) {
+  out.nonce = r.Blob(64);
+  return r.ok() && out.nonce.size() >= 16;
+}
+
+void AuthResponseMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.String(device_id);
+  w.Blob(mac);
+}
+
+bool AuthResponseMessage::Decode(ByteReader& r, AuthResponseMessage& out) {
+  out.device_id = r.String(kMaxStringBytes);
+  out.mac = r.Blob(64);
+  return r.ok() && !out.device_id.empty() && out.mac.size() == 32;
+}
+
+void AuthResultMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U8(authenticated ? 1 : 0);
+  w.U16(static_cast<std::uint16_t>(reason));
+  w.U32(session_ttl_seconds);
+  w.U16(media_port);
+  w.U32(media_token);
+}
+
+bool AuthResultMessage::Decode(ByteReader& r, AuthResultMessage& out) {
+  out.authenticated = r.U8() != 0;
+  const std::uint16_t raw_reason = r.U16();
+  out.session_ttl_seconds = r.U32();
+  out.media_port = r.U16();
+  out.media_token = r.U32();
+  if (!r.ok() || !IsKnownReason(raw_reason)) return false;
+  if (out.authenticated && out.media_port == 0) return false;
+  out.reason = static_cast<DisconnectReason>(raw_reason);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Display configuration
+// ---------------------------------------------------------------------------
+
+void DisplayConfigMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  WriteMode(w, mode);
+  w.U8(static_cast<std::uint8_t>(orientation));
+  w.F32(scale_factor);
+  w.U16(static_cast<std::uint16_t>(codec));
+  w.U32(target_bitrate_kbps);
+}
+
+bool DisplayConfigMessage::Decode(ByteReader& r, DisplayConfigMessage& out) {
+  if (!ReadMode(r, out.mode)) return false;
+  const std::uint8_t raw_orientation = r.U8();
+  out.scale_factor = r.F32();
+  const std::uint16_t raw_codec = r.U16();
+  out.target_bitrate_kbps = r.U32();
+  if (!r.ok()) return false;
+  if (raw_orientation > static_cast<std::uint8_t>(Orientation::kPortrait)) return false;
+  if (!IsKnownCodec(raw_codec) || raw_codec == 0) return false;
+  if (!(out.scale_factor >= 0.5f && out.scale_factor <= 4.0f)) return false;
+  // An absurd bitrate request is a protocol error, not something to clamp
+  // silently, because it usually means the sender disagrees about units.
+  if (out.target_bitrate_kbps == 0 || out.target_bitrate_kbps > 500000) return false;
+  out.orientation = static_cast<Orientation>(raw_orientation);
+  out.codec = static_cast<CodecId>(raw_codec);
+  return true;
+}
+
+void DisplayConfigAckMessage::Encode(std::vector<std::uint8_t>& out) const {
+  ByteWriter w(out);
+  w.U8(accepted ? 1 : 0);
+  WriteMode(w, granted_mode);
+  w.U16(static_cast<std::uint16_t>(codec));
+  w.U32(granted_bitrate_kbps);
+  w.String(message);
+}
+
+bool DisplayConfigAckMessage::Decode(ByteReader& r, DisplayConfigAckMessage& out) {
+  out.accepted = r.U8() != 0;
+  if (!ReadMode(r, out.granted_mode)) return false;
+  const std::uint16_t raw_codec = r.U16();
+  out.granted_bitrate_kbps = r.U32();
+  out.message = r.String(kMaxStringBytes);
+  if (!r.ok() || !IsKnownCodec(raw_codec)) return false;
+  out.codec = static_cast<CodecId>(raw_codec);
+  return true;
+}
