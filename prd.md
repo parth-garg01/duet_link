@@ -651,3 +651,384 @@ Metal.
 ### Exit criteria
 
 A Windows-generated test stream appears smoothly on the iPad.
+
+---
+
+# Phase 9 — End-to-End Display Pipeline
+
+### Objective
+
+Connect all previous components.
+
+```text
+Windows Virtual Display
+        ↓
+Frame Capture
+        ↓
+Hardware Encoder
+        ↓
+Network
+        ↓
+iPad Decoder
+        ↓
+Metal
+        ↓
+iPad Display
+```
+
+### MVP acceptance test
+
+1. Connect iPad.
+2. Windows creates Display 2.
+3. Open Notepad.
+4. Drag Notepad to Display 2.
+5. Notepad appears on iPad.
+6. Move the window around.
+7. Observe smooth rendering.
+8. Close iPad app.
+9. Display 2 disappears.
+
+---
+
+# Phase 10 — Latency Optimization
+
+### Target
+
+```text
+Excellent: <20 ms
+Target:    <30 ms
+Acceptable MVP: <50 ms
+Poor:      >100 ms
+```
+
+Measure each component independently:
+
+```text
+Capture latency
+Encoder latency
+Network latency
+Decoder latency
+Render latency
+End-to-end latency
+```
+
+### Optimization rules
+
+- Avoid unnecessary CPU/GPU copies.
+- Prefer hardware encoding.
+- Prefer hardware decoding.
+- Use bounded buffers.
+- Drop stale frames.
+- Avoid synchronous blocking.
+- Minimize keyframe frequency while retaining recovery.
+- Measure rather than guess.
+
+---
+
+# Phase 11 — Adaptive Quality
+
+The application should dynamically respond to network conditions.
+
+Monitor:
+
+- RTT
+- packet loss
+- bandwidth
+- FPS
+- decode time
+- encode time
+- queue depth
+
+Possible adaptive controls:
+
+```text
+Resolution
+Bitrate
+Frame rate
+Codec
+```
+
+Example:
+
+```text
+Excellent network
+→ 1440p / 60 FPS / high bitrate
+
+Poor network
+→ 1080p / 60 FPS / reduced bitrate
+
+Very poor network
+→ 1080p / 30 FPS
+```
+
+---
+
+# Phase 12 — Input
+
+After the display pipeline is stable, implement:
+
+1. Mouse input.
+2. Touch input.
+3. Keyboard input.
+4. Apple Pencil.
+
+Input architecture:
+
+```text
+iPad
+   ↓
+Input Event
+   ↓
+Protocol
+   ↓
+Windows
+   ↓
+Input Injection / Display Input Layer
+```
+
+Input must never block video rendering.
+
+---
+
+# Phase 13 — Production Hardening
+
+### Requirements
+
+- Crash recovery.
+- Automatic reconnection.
+- Driver cleanup.
+- Session cleanup.
+- Resource cleanup.
+- Logging.
+- Diagnostics.
+- Installer.
+- Uninstaller.
+- Driver installation/removal.
+- Windows startup option.
+- Version compatibility checks.
+
+---
+
+# 9. Sanity Checks
+
+The AI coding agent must perform sanity checks continuously rather than waiting until the end.
+
+## Build sanity
+
+After meaningful changes:
+
+- Windows project compiles.
+- iPad project compiles.
+- No new compiler warnings where avoidable.
+- Protocol definitions remain synchronized.
+
+---
+
+## Runtime sanity
+
+Every major milestone must verify:
+
+- No crash.
+- No memory leak.
+- No runaway CPU usage.
+- No runaway GPU usage.
+- No unbounded queues.
+- No thread deadlocks.
+- Clean shutdown.
+
+---
+
+## Network sanity
+
+Test:
+
+- Internet unavailable.
+- Same Wi-Fi.
+- Laptop hotspot.
+- High latency.
+- Packet loss.
+- Temporary Wi-Fi loss.
+- iPad disconnect.
+- Windows disconnect.
+- Wrong client.
+- Duplicate connection.
+
+---
+
+## Display sanity
+
+Test:
+
+- 1080p.
+- 1440p.
+- 60 Hz.
+- Landscape.
+- Portrait.
+- Display reconnect.
+- Windows sleep/wake.
+- Lock/unlock.
+- Resolution change.
+- Display settings changes.
+
+---
+
+## Lifecycle sanity
+
+Test this exact sequence repeatedly:
+
+```text
+Start Windows app
+        ↓
+Open iPad app
+        ↓
+Connect
+        ↓
+Create virtual display
+        ↓
+Stream
+        ↓
+Close iPad app
+        ↓
+Virtual display removed
+        ↓
+Open iPad app again
+        ↓
+Reconnect
+```
+
+Repeat at least 20 times during MVP testing.
+
+---
+
+## Long-running sanity test
+
+Run:
+
+```text
+Connected
+Streaming
+60 FPS
+30–60 minutes
+```
+
+Monitor:
+
+- RAM
+- VRAM
+- CPU
+- GPU
+- FPS
+- dropped frames
+- network bandwidth
+- queue size
+
+The system must not continuously increase resource consumption.
+
+---
+
+# 10. Diagnostics
+
+The application should expose:
+
+```text
+Connection
+──────────────
+Device: iPad Pro
+Transport: Wi-Fi
+Signal: Good
+RTT: 4 ms
+
+Display
+──────────────
+Resolution: 2560×1440
+Refresh: 60 Hz
+FPS: 59.8
+
+Video
+──────────────
+Codec: H.264
+Bitrate: 45 Mbps
+Encoder: Hardware
+Decoder: Hardware
+
+Latency
+──────────────
+Capture: 2 ms
+Encode: 4 ms
+Network: 4 ms
+Decode: 3 ms
+Render: 2 ms
+Total: 15 ms
+```
+
+---
+
+# 11. Logging
+
+Use structured logging.
+
+Every session should have:
+
+```text
+Session ID
+Device ID
+Start time
+End time
+Resolution
+Codec
+Bitrate
+FPS
+Errors
+Disconnect reason
+```
+
+Log levels:
+
+```text
+TRACE
+DEBUG
+INFO
+WARN
+ERROR
+FATAL
+```
+
+Never log:
+
+- passwords
+- private keys
+- authentication secrets
+- unnecessary personal information
+
+---
+
+# 12. Error Handling
+
+Errors should be actionable.
+
+Bad:
+
+```text
+Connection failed.
+```
+
+Better:
+
+```text
+Unable to connect to iPad.
+
+Possible causes:
+- iPad is not on the same local network.
+- iPadDisplay is not running.
+- Windows Firewall blocked the connection.
+
+Check your local network and try again.
+```
+
+---
+
+# 13. Windows Firewall
+
+The application should detect whether required local network access is blocked.
+
+The installer/setup flow should clearly explain any required Windows Firewall rule.
