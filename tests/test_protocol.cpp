@@ -219,4 +219,106 @@ IPD_TEST(CapabilitiesRoundTrip) {
   IPD_EXPECT_FALSE(out.supports_pencil);
 }
 
+IPD_TEST(CapabilitiesRejectsTooManyModes) {
+  std::vector<std::uint8_t> payload;
+  ByteWriter w(payload);
+  w.U32(kMaxArrayElements + 1);
+
+  ByteReader r(payload);
+  CapabilitiesMessage out;
+  IPD_EXPECT_FALSE(CapabilitiesMessage::Decode(r, out));
+}
+
+IPD_TEST(DisplayConfigRejectsOutOfRangeGeometry) {
+  // The client asks for a display far larger than anything supported. This has
+  // to be caught in the decoder, before the number reaches the driver.
+  std::vector<std::uint8_t> payload;
+  ByteWriter w(payload);
+  w.U32(100000);  // width
+  w.U32(100000);  // height
+  w.U32(60);
+  w.U8(0);
+  w.F32(2.0f);
+  w.U16(static_cast<std::uint16_t>(CodecId::kH264));
+  w.U32(30000);
+
+  ByteReader r(payload);
+  DisplayConfigMessage out;
+  IPD_EXPECT_FALSE(DisplayConfigMessage::Decode(r, out));
+}
+
+IPD_TEST(DisplayConfigRejectsZeroRefreshRate) {
+  std::vector<std::uint8_t> payload;
+  ByteWriter w(payload);
+  w.U32(1920);
+  w.U32(1080);
+  w.U32(0);
+  w.U8(0);
+  w.F32(2.0f);
+  w.U16(1);
+  w.U32(30000);
+
+  ByteReader r(payload);
+  DisplayConfigMessage out;
+  IPD_EXPECT_FALSE(DisplayConfigMessage::Decode(r, out));
+}
+
+IPD_TEST(DisplayConfigRejectsUnknownCodec) {
+  std::vector<std::uint8_t> payload;
+  ByteWriter w(payload);
+  w.U32(1920);
+  w.U32(1080);
+  w.U32(60);
+  w.U8(0);
+  w.F32(2.0f);
+  w.U16(999);
+  w.U32(30000);
+
+  ByteReader r(payload);
+  DisplayConfigMessage out;
+  IPD_EXPECT_FALSE(DisplayConfigMessage::Decode(r, out));
+}
+
+IPD_TEST(DisplayConfigAcceptsValidRequest) {
+  DisplayConfigMessage in;
+  in.mode = {2560, 1440, 60};
+  in.orientation = Orientation::kLandscape;
+  in.scale_factor = 2.0f;
+  in.codec = CodecId::kH264;
+  in.target_bitrate_kbps = 45000;
+
+  std::vector<std::uint8_t> payload;
+  in.Encode(payload);
+
+  ByteReader r(payload);
+  DisplayConfigMessage out;
+  IPD_EXPECT_TRUE(DisplayConfigMessage::Decode(r, out));
+  IPD_EXPECT_TRUE(out.mode == in.mode);
+  IPD_EXPECT_EQ(out.target_bitrate_kbps, 45000u);
+}
+
+IPD_TEST(AuthResponseRequiresFullLengthMac) {
+  AuthResponseMessage in;
+  in.device_id = "device";
+  in.mac = std::vector<std::uint8_t>(16, 0xAB);  // truncated MAC
+
+  std::vector<std::uint8_t> payload;
+  in.Encode(payload);
+
+  ByteReader r(payload);
+  AuthResponseMessage out;
+  IPD_EXPECT_FALSE(AuthResponseMessage::Decode(r, out));
+}
+
+IPD_TEST(DisconnectRejectsUnknownReasonCode) {
+  std::vector<std::uint8_t> payload;
+  ByteWriter w(payload);
+  w.U16(4242);
+  w.String("");
+
+  ByteReader r(payload);
+  DisconnectMessage out;
+  IPD_EXPECT_FALSE(DisconnectMessage::Decode(r, out));
+}
+
 IPD_TEST_MAIN("protocol")
