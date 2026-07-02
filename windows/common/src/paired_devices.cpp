@@ -148,3 +148,68 @@ bool PairedDeviceStore::Load(const std::string& path) {
   IPD_INFO(kSubsystem, "loaded %zu paired device(s)", devices_.size());
   return true;
 }
+
+bool PairedDeviceStore::Save(const std::string& path) const {
+  std::vector<std::uint8_t> plain;
+  protocol::ByteWriter w(plain);
+  w.U32(kStoreMagic);
+  w.U16(kStoreVersion);
+  w.U32(static_cast<std::uint32_t>(devices_.size()));
+  for (const auto& [id, d] : devices_) {
+    w.String(d.device_id);
+    w.String(d.device_name);
+    w.Blob(d.secret);
+    w.U64(d.paired_at_unix);
+    w.U64(d.last_seen_unix);
+  }
+
+  std::vector<std::uint8_t> sealed;
+  if (!ProtectData(plain, sealed)) {
+    // Refusing is deliberate. See the note in the header.
+    IPD_ERROR(kSubsystem,
+              "cannot encrypt the paired device store, refusing to write it in plain text");
+    std::fill(plain.begin(), plain.end(), 0);
+    return false;
+  }
+  std::fill(plain.begin(), plain.end(), 0);
+
+  const std::string temp = path + ".tmp";
+  {
+    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+    if (!file) {
+      IPD_ERROR(kSubsystem, "cannot open %s for writing", temp.c_str());
+      return false;
+    }
+    file.write(reinterpret_cast<const char*>(sealed.data()),
+               static_cast<std::streamsize>(sealed.size()));
+    if (!file.good()) return false;
+  }
+  std::remove(path.c_str());
+  if (std::rename(temp.c_str(), path.c_str()) != 0) {
+    IPD_ERROR(kSubsystem, "cannot move the paired device store into place");
+    return false;
+  }
+  return true;
+}
+
+const PairedDevice* PairedDeviceStore::Find(const std::string& device_id) const {
+  const auto it = devices_.find(device_id);
+  return it == devices_.end() ? nullptr : &it->second;
+}
+
+bool PairedDeviceStore::IsPaired(const std::string& device_id) const {
+  return Find(device_id) != nullptr;
+}
+
+const PairedDevice& PairedDeviceStore::Add(const std::string& device_id,
+                                           const std::string& device_name,
+                                           std::vector<std::uint8_t> secret) {
+  PairedDevice d;
+  d.device_id = device_id;
+  d.device_name = device_name;
+  d.secret = std::move(secret);
+  d.paired_at_unix = UnixSeconds();
+  d.last_seen_unix = d.paired_at_unix;
+  devices_[device_id] = std::move(d);
+  return devices_[device_id];
+}
