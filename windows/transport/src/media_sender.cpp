@@ -115,3 +115,37 @@ void MediaSender::Close() {
   has_destination_.store(false);
   socket_.Close();
 }
+
+MediaSenderStats MediaSender::stats() const {
+  MediaSenderStats s;
+  s.frames_sent = frames_sent_.load();
+  s.datagrams_sent = datagrams_sent_.load();
+  s.bytes_sent = bytes_sent_.load();
+  s.send_failures = send_failures_.load();
+  s.frames_dropped_socket_full = frames_dropped_.load();
+  s.megabits_per_second = throughput_.megabits_per_second();
+  return s;
+}
+
+void EncodeMediaFeedback(const MediaFeedback& feedback, std::vector<std::uint8_t>& out) {
+  protocol::ByteWriter w(out);
+  w.U32(feedback.last_frame_id);
+  w.U32(feedback.frames_received);
+  w.U32(feedback.frames_incomplete);
+  w.U32(feedback.packets_lost);
+  w.U32(feedback.jitter_us);
+  w.U64(feedback.client_time_us);
+}
+
+bool DecodeMediaFeedback(const std::uint8_t* payload, std::size_t len, MediaFeedback& out) {
+  protocol::ByteReader r(payload, len);
+  out.last_frame_id = r.U32();
+  out.frames_received = r.U32();
+  out.frames_incomplete = r.U32();
+  out.packets_lost = r.U32();
+  out.jitter_us = r.U32();
+  out.client_time_us = r.U64();
+  return r.ok();
+}
+
+}  // namespace ipd::transport
