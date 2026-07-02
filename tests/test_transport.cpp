@@ -129,4 +129,86 @@ IPD_TEST(DnsNameDecodeRejectsALabelRunningPastTheBuffer) {
   IPD_EXPECT_FALSE(DecodeDnsName(packet, 0, decoded, consumed));
 }
 
+IPD_TEST(DnsNameDecodeHandlesRandomGarbageWithoutCrashing) {
+  std::uint32_t state = 987654321;
+  for (int iteration = 0; iteration < 3000; ++iteration) {
+    std::vector<std::uint8_t> packet(64);
+    for (auto& b : packet) {
+      state = state * 1103515245u + 12345u;
+      b = static_cast<std::uint8_t>((state >> 16) & 0xFF);
+    }
+    std::string decoded;
+    std::size_t consumed = 0;
+    DecodeDnsName(packet, 0, decoded, consumed);  // must not crash
+  }
+  IPD_EXPECT_TRUE(true);
+}
+
+// ---------------------------------------------------------------------------
+// Control channel over a real socket
+// ---------------------------------------------------------------------------
+
+IPD_TEST(ControlChannelDeliversAWholeMessage) {
+  SocketSubsystem::Initialize();
+
+  TcpListener listener;
+  TcpSocket client_socket;
+  TcpSocket server_socket;
+  IPD_EXPECT_TRUE(MakeConnectedPair(listener, client_socket, server_socket));
+  if (!server_socket.valid()) return;
+
+  ControlChannel client(std::move(client_socket));
+  ControlChannel server(std::move(server_socket));
+
+  HelloMessage hello;
+  hello.device_id = "device-1";
+  hello.device_name = "Test iPad";
+  hello.os_version = "iPadOS 18";
+  hello.app_version = "0.1.0";
+  IPD_EXPECT_TRUE(client.SendMessage(ControlType::kHello, hello));
+
+  ControlMessage received;
+  ChannelError error = ChannelError::kNone;
+  IPD_EXPECT_TRUE(server.Receive(received, 3000, error));
+  IPD_EXPECT_TRUE(received.header.type == ControlType::kHello);
+
+  HelloMessage decoded;
+  auto reader = received.reader();
+  IPD_EXPECT_TRUE(HelloMessage::Decode(reader, decoded));
+  IPD_EXPECT_STREQ(decoded.device_name, "Test iPad");
+}
+
+IPD_TEST(ControlChannelSeparatesBackToBackMessages) {
+  // TCP may coalesce these into one read. The framing layer is what has to put
+  // the boundary back, and getting this wrong is the classic bug in this layer.
+  SocketSubsystem::Initialize();
+
+  TcpListener listener;
+  TcpSocket client_socket;
+  TcpSocket server_socket;
+  IPD_EXPECT_TRUE(MakeConnectedPair(listener, client_socket, server_socket));
+  if (!server_socket.valid()) return;
+
+  ControlChannel client(std::move(client_socket));
+  ControlChannel server(std::move(server_socket));
+
+  for (int i = 0; i < 20; ++i) {
+    PingMessage ping;
+    ping.sequence = static_cast<std::uint32_t>(i);
+    ping.sent_us = static_cast<std::uint64_t>(i) * 1000;
+    client.SendMessage(ControlType::kPing, ping);
+  }
+
+  for (int i = 0; i < 20; ++i) {
+    ControlMessage received;
+    ChannelError error = ChannelError::kNone;
+    IPD_EXPECT_TRUE(server.Receive(received, 3000, error));
+    PingMessage ping;
+    auto reader = received.reader();
+    IPD_EXPECT_TRUE(PingMessage::Decode(reader, ping));
+    IPD_EXPECT_EQ(ping.sequence, static_cast<std::uint32_t>(i));
+  }
+  IPD_EXPECT_EQ(server.messages_received(), 20ull);
+}
+
 IPD_TEST_MAIN("transport")
