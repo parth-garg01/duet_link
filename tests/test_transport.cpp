@@ -211,4 +211,89 @@ IPD_TEST(ControlChannelSeparatesBackToBackMessages) {
   IPD_EXPECT_EQ(server.messages_received(), 20ull);
 }
 
+IPD_TEST(ControlChannelReassemblesAMessageSplitAcrossReads) {
+  SocketSubsystem::Initialize();
+
+  TcpListener listener;
+  TcpSocket client_socket;
+  TcpSocket server_socket;
+  IPD_EXPECT_TRUE(MakeConnectedPair(listener, client_socket, server_socket));
+  if (!server_socket.valid()) return;
+
+  // A large capabilities message, sent one byte at a time with pauses. Nothing
+  // may be delivered until the last byte arrives.
+  CapabilitiesMessage caps;
+  for (int i = 0; i < 30; ++i) {
+    caps.supported_modes.push_back({1920, 1080, 60});
+  }
+  caps.supported_codecs = {CodecId::kH264};
+  std::vector<std::uint8_t> payload;
+  caps.Encode(payload);
+  const auto frame = BuildControlFrame(ControlType::kCapabilities, 1, payload);
+
+  ControlChannel server(std::move(server_socket));
+
+  std::thread trickle([&client_socket, &frame] {
+    for (std::size_t i = 0; i < frame.size(); ++i) {
+      client_socket.Send(frame.data() + i, 1);
+      if (i % 20 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+
+  ControlMessage received;
+  ChannelError error = ChannelError::kNone;
+  const bool got = server.Receive(received, 5000, error);
+  trickle.join();
+
+  IPD_EXPECT_TRUE(got);
+  if (!got) return;
+  IPD_EXPECT_EQ(received.payload.size(), payload.size());
+
+  CapabilitiesMessage decoded;
+  auto reader = received.reader();
+  IPD_EXPECT_TRUE(CapabilitiesMessage::Decode(reader, decoded));
+  IPD_EXPECT_EQ(decoded.supported_modes.size(), std::size_t{30});
+}
+
+IPD_TEST(ControlChannelRejectsAMalformedHeaderAndClosesTheConnection) {
+  // There is no way to resynchronize a byte stream after a bad header, so the
+  // connection has to end rather than continue reading noise as messages.
+  SocketSubsystem::Initialize();
+
+  TcpListener listener;
+  TcpSocket client_socket;
+  TcpSocket server_socket;
+  IPD_EXPECT_TRUE(MakeConnectedPair(listener, client_socket, server_socket));
+  if (!server_socket.valid()) return;
+
+  ControlChannel server(std::move(server_socket));
+
+  const std::uint8_t garbage[32] = {0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA};
+  client_socket.SendAll(garbage, sizeof(garbage));
+
+  ControlMessage received;
+  ChannelError error = ChannelError::kNone;
+  IPD_EXPECT_FALSE(server.Receive(received, 2000, error));
+  IPD_EXPECT_TRUE(error == ChannelError::kMalformedMessage);
+  IPD_EXPECT_FALSE(server.connected());
+}
+
+IPD_TEST(ControlChannelReportsPeerClose) {
+  SocketSubsystem::Initialize();
+
+  TcpListener listener;
+  TcpSocket client_socket;
+  TcpSocket server_socket;
+  IPD_EXPECT_TRUE(MakeConnectedPair(listener, client_socket, server_socket));
+  if (!server_socket.valid()) return;
+
+  ControlChannel server(std::move(server_socket));
+  client_socket.Close();
+
+  ControlMessage received;
+  ChannelError error = ChannelError::kNone;
+  IPD_EXPECT_FALSE(server.Receive(received, 2000, error));
+  IPD_EXPECT_TRUE(error == ChannelError::kPeerClosed);
+}
+
 IPD_TEST_MAIN("transport")
