@@ -296,4 +296,143 @@ IPD_TEST(ControlChannelReportsPeerClose) {
   IPD_EXPECT_TRUE(error == ChannelError::kPeerClosed);
 }
 
+IPD_TEST(ControlChannelTimesOutWithoutFailing) {
+  // An idle connection is normal. A timeout must not be treated as an error or
+  // every quiet second would drop the session.
+  SocketSubsystem::Initialize();
+
+  TcpListener listener;
+  TcpSocket client_socket;
+  TcpSocket server_socket;
+  IPD_EXPECT_TRUE(MakeConnectedPair(listener, client_socket, server_socket));
+  if (!server_socket.valid()) return;
+
+  ControlChannel server(std::move(server_socket));
+
+  ControlMessage received;
+  ChannelError error = ChannelError::kNone;
+  IPD_EXPECT_FALSE(server.Receive(received, 150, error));
+  IPD_EXPECT_TRUE(error == ChannelError::kTimeout);
+  IPD_EXPECT_TRUE(server.connected());
+}
+
+IPD_TEST(ControlChannelRefusesToSendAnOversizedPayload) {
+  SocketSubsystem::Initialize();
+
+  TcpListener listener;
+  TcpSocket client_socket;
+  TcpSocket server_socket;
+  IPD_EXPECT_TRUE(MakeConnectedPair(listener, client_socket, server_socket));
+  if (!server_socket.valid()) return;
+
+  ControlChannel client(std::move(client_socket));
+  const std::vector<std::uint8_t> oversized(kMaxControlPayloadBytes + 1, 0);
+  IPD_EXPECT_FALSE(client.Send(ControlType::kHello, oversized));
+}
+
+// ---------------------------------------------------------------------------
+// Media sender
+// ---------------------------------------------------------------------------
+
+IPD_TEST(MediaSenderFragmentsAFrameAcrossTheWire) {
+  SocketSubsystem::Initialize();
+
+  UdpSocket receiver;
+  IPD_EXPECT_TRUE(receiver.Bind(0));
+  receiver.SetReceiveTimeout(1500);
+  receiver.SetReceiveBufferSize(4 * 1024 * 1024);
+
+  MediaSender sender;
+  IPD_EXPECT_TRUE(sender.Open(0));
+  sender.SetDestination(Endpoint{"127.0.0.1", receiver.local_port()}, 0xABCDEF01);
+
+  std::vector<std::uint8_t> frame(50000);
+  for (std::size_t i = 0; i < frame.size(); ++i) {
+    frame[i] = static_cast<std::uint8_t>(i & 0xFF);
+  }
+
+  std::atomic<bool> done{false};
+  FrameReassembler reassembler;
+  FrameReassembler::CompletedFrame completed;
+  std::atomic<bool> reassembled{false};
+
+  std::thread receive_thread([&] {
+    std::vector<std::uint8_t> buffer(2048);
+    while (!done.load()) {
+      Endpoint source;
+      const int received = receiver.ReceiveFrom(buffer.data(), buffer.size(), source);
+      if (received <= 0) continue;
+      if (reassembler.Push(buffer.data(), static_cast<std::size_t>(received), 0xABCDEF01,
+                           completed)) {
+        reassembled.store(true);
+        break;
+      }
+    }
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  IPD_EXPECT_TRUE(sender.SendFrame(1, 123456, true, true, frame.data(), frame.size()));
+
+  for (int i = 0; i < 200 && !reassembled.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  done.store(true);
+  receive_thread.join();
+
+  IPD_EXPECT_TRUE(reassembled.load());
+  if (reassembled.load()) {
+    IPD_EXPECT_EQ(completed.frame_id, 1u);
+    IPD_EXPECT_EQ(completed.capture_us, 123456ull);
+    IPD_EXPECT_TRUE(completed.keyframe);
+    IPD_EXPECT_TRUE(completed.data == frame);
+  }
+
+  const auto stats = sender.stats();
+  IPD_EXPECT_EQ(stats.frames_sent, 1ull);
+  IPD_EXPECT_TRUE(stats.datagrams_sent > 1);
+}
+
+IPD_TEST(MediaSenderRefusesToSendWithoutADestination) {
+  MediaSender sender;
+  IPD_EXPECT_TRUE(sender.Open(0));
+  const std::vector<std::uint8_t> frame(1000, 0);
+  IPD_EXPECT_FALSE(sender.SendFrame(1, 0, true, false, frame.data(), frame.size()));
+}
+
+IPD_TEST(MediaFeedbackRoundTrips) {
+  MediaFeedback in;
+  in.last_frame_id = 4242;
+  in.frames_received = 3600;
+  in.frames_incomplete = 3;
+  in.packets_lost = 17;
+  in.jitter_us = 850;
+  in.client_time_us = 999999999;
+
+  std::vector<std::uint8_t> payload;
+  EncodeMediaFeedback(in, payload);
+
+  MediaFeedback out;
+  IPD_EXPECT_TRUE(DecodeMediaFeedback(payload.data(), payload.size(), out));
+  IPD_EXPECT_EQ(out.last_frame_id, 4242u);
+  IPD_EXPECT_EQ(out.packets_lost, 17u);
+  IPD_EXPECT_EQ(out.client_time_us, 999999999ull);
+}
+
+IPD_TEST(MediaFeedbackRejectsATruncatedPayload) {
+  const std::vector<std::uint8_t> truncated(4, 0);
+  MediaFeedback out;
+  IPD_EXPECT_FALSE(DecodeMediaFeedback(truncated.data(), truncated.size(), out));
+}
+
+IPD_TEST(LocalInterfaceEnumerationReturnsSomething) {
+  SocketSubsystem::Initialize();
+  const auto interfaces = EnumerateLocalInterfaces();
+  // A machine with no network at all is possible, so this only checks that the
+  // preferred address is always usable rather than empty.
+  const std::string preferred = PreferredLocalAddress();
+  IPD_EXPECT_FALSE(preferred.empty());
+  IPD_EXPECT_FALSE(HostName().empty());
+  (void)interfaces;
+}
+
 IPD_TEST_MAIN("transport")
