@@ -78,3 +78,64 @@ const char* LogLevelName(LogLevel level) {
   }
   return "?????";
 }
+
+bool ParseLogLevel(const std::string& text, LogLevel& out) {
+  std::string t;
+  t.reserve(text.size());
+  for (char c : text) t.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+  if (t == "TRACE") { out = LogLevel::kTrace; return true; }
+  if (t == "DEBUG") { out = LogLevel::kDebug; return true; }
+  if (t == "INFO") { out = LogLevel::kInfo; return true; }
+  if (t == "WARN" || t == "WARNING") { out = LogLevel::kWarn; return true; }
+  if (t == "ERROR") { out = LogLevel::kError; return true; }
+  if (t == "FATAL") { out = LogLevel::kFatal; return true; }
+  if (t == "OFF" || t == "NONE") { out = LogLevel::kOff; return true; }
+  return false;
+}
+
+bool InitLogging(const LogOptions& options) {
+  LoggerState& s = State();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  if (s.file != nullptr) {
+    std::fclose(s.file);
+    s.file = nullptr;
+  }
+  s.options = options;
+  s.bytes_written = 0;
+  s.initialized = true;
+  LevelAtomic().store(static_cast<int>(options.level));
+
+  if (options.file_path.empty()) return true;
+
+  s.file = std::fopen(options.file_path.c_str(), "ab");
+  if (s.file == nullptr) {
+    // Console logging still works, so this is a degraded start rather than a
+    // hard failure. Say so plainly instead of failing silently.
+    std::fprintf(stderr, "logging: unable to open log file %s\n", options.file_path.c_str());
+    return false;
+  }
+  std::fseek(s.file, 0, SEEK_END);
+  s.bytes_written = static_cast<std::uint64_t>(std::ftell(s.file));
+  return true;
+}
+
+void ShutdownLogging() {
+  LoggerState& s = State();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  if (s.file != nullptr) {
+    std::fflush(s.file);
+    std::fclose(s.file);
+    s.file = nullptr;
+  }
+  s.initialized = false;
+}
+
+void SetLogLevel(LogLevel level) { LevelAtomic().store(static_cast<int>(level)); }
+
+LogLevel GetLogLevel() { return static_cast<LogLevel>(LevelAtomic().load()); }
+
+void SetLogSessionId(const std::string& session_id) {
+  LoggerState& s = State();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  s.session_id = session_id;
+}
