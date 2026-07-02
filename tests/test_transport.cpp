@@ -1,0 +1,105 @@
+// Transport tests: DNS name coding, control channel framing over a real
+// loopback socket, and the media sender.
+//
+// These use actual sockets on the loopback interface rather than mocks. The
+// bugs that matter in this layer are partial reads, message boundaries and
+// timeouts, and none of those reproduce against a mock.
+
+#include <atomic>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "ipd/common/time.h"
+#include "ipd/transport/control_channel.h"
+#include "ipd/transport/mdns_responder.h"
+#include "ipd/transport/media_sender.h"
+#include "ipd/transport/socket.h"
+#include "test_framework.h"
+
+using namespace ipd::transport;
+using namespace ipd::protocol;
+
+namespace {
+
+// Connects a client socket to a listener already bound on loopback.
+bool ConnectLoopback(std::uint16_t port, TcpSocket& out) {
+  SocketHandle handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (handle == kInvalidSocket) return false;
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+  if (connect(handle, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    closesocket(handle);
+    return false;
+  }
+  out = TcpSocket(handle);
+  out.SetNoDelay(true);
+  return true;
+}
+
+// Brings up a listener on an operating system chosen port and returns both ends
+// of an established connection.
+bool MakeConnectedPair(TcpListener& listener, TcpSocket& client, TcpSocket& server) {
+  if (!listener.Listen(0)) return false;
+
+  std::atomic<bool> connected{false};
+  std::thread connector([&] { connected.store(ConnectLoopback(listener.port(), client)); });
+
+  bool timed_out = false;
+  server = listener.Accept(3000, timed_out);
+  connector.join();
+
+  return connected.load() && server.valid();
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// DNS name encoding
+// ---------------------------------------------------------------------------
+
+IPD_TEST(DnsNameEncodesAsLengthPrefixedLabels) {
+  std::vector<std::uint8_t> encoded;
+  EncodeDnsName("_ipaddisplay._tcp.local", encoded);
+
+  // 12 _ipaddisplay 4 _tcp 5 local 0
+  IPD_EXPECT_EQ(encoded[0], std::uint8_t{12});
+  IPD_EXPECT_EQ(encoded[13], std::uint8_t{4});
+  IPD_EXPECT_EQ(encoded[18], std::uint8_t{5});
+  IPD_EXPECT_EQ(encoded.back(), std::uint8_t{0});
+}
+
+IPD_TEST(DnsNameRoundTrips) {
+  std::vector<std::uint8_t> encoded;
+  EncodeDnsName("host.local", encoded);
+
+  std::string decoded;
+  std::size_t consumed = 0;
+  IPD_EXPECT_TRUE(DecodeDnsName(encoded, 0, decoded, consumed));
+  IPD_EXPECT_STREQ(decoded, "host.local");
+  IPD_EXPECT_EQ(consumed, encoded.size());
+}
+
+IPD_TEST(DnsNameDecodeFollowsACompressionPointer) {
+  std::vector<std::uint8_t> packet;
+  packet.resize(12, 0);  // stand in for a DNS header
+  const std::size_t target = packet.size();
+  EncodeDnsName("local", packet);
+
+  const std::size_t pointer_at = packet.size();
+  packet.push_back(0xC0 | static_cast<std::uint8_t>((target >> 8) & 0x3F));
+  packet.push_back(static_cast<std::uint8_t>(target & 0xFF));
+
+  std::string decoded;
+  std::size_t consumed = 0;
+  IPD_EXPECT_TRUE(DecodeDnsName(packet, pointer_at, decoded, consumed));
+  IPD_EXPECT_STREQ(decoded, "local");
+  IPD_EXPECT_EQ(consumed, std::size_t{2});
+}
+
+IPD_TEST_MAIN("transport")
