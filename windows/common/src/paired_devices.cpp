@@ -213,3 +213,38 @@ const PairedDevice& PairedDeviceStore::Add(const std::string& device_id,
   devices_[device_id] = std::move(d);
   return devices_[device_id];
 }
+
+bool PairedDeviceStore::Remove(const std::string& device_id) {
+  return devices_.erase(device_id) > 0;
+}
+
+void PairedDeviceStore::Clear() { devices_.clear(); }
+
+void PairedDeviceStore::TouchLastSeen(const std::string& device_id) {
+  const auto it = devices_.find(device_id);
+  if (it != devices_.end()) it->second.last_seen_unix = UnixSeconds();
+}
+
+std::size_t PairedDeviceStore::PruneOlderThan(std::uint64_t max_age_seconds) {
+  const std::uint64_t now = UnixSeconds();
+  std::size_t removed = 0;
+  for (auto it = devices_.begin(); it != devices_.end();) {
+    const std::uint64_t last = it->second.last_seen_unix;
+    if (last != 0 && now > last && now - last > max_age_seconds) {
+      it = devices_.erase(it);
+      ++removed;
+    } else {
+      ++it;
+    }
+  }
+  return removed;
+}
+
+std::vector<PairedDevice> PairedDeviceStore::All() const {
+  std::vector<PairedDevice> out;
+  out.reserve(devices_.size());
+  for (const auto& [id, d] : devices_) out.push_back(d);
+  return out;
+}
+
+}  // namespace ipd::common
