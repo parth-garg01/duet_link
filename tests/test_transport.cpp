@@ -102,4 +102,31 @@ IPD_TEST(DnsNameDecodeFollowsACompressionPointer) {
   IPD_EXPECT_EQ(consumed, std::size_t{2});
 }
 
+IPD_TEST(DnsNameDecodeRejectsAPointerLoop) {
+  // A packet whose pointer points at itself would spin forever without the
+  // jump limit. This is a denial of service in one crafted datagram.
+  std::vector<std::uint8_t> packet;
+  packet.resize(12, 0);
+  packet.push_back(0xC0);
+  packet.push_back(12);  // points back at itself
+
+  std::string decoded;
+  std::size_t consumed = 0;
+  IPD_EXPECT_FALSE(DecodeDnsName(packet, 12, decoded, consumed));
+}
+
+IPD_TEST(DnsNameDecodeRejectsAnOutOfRangePointer) {
+  std::vector<std::uint8_t> packet = {0xC0, 0xFF};
+  std::string decoded;
+  std::size_t consumed = 0;
+  IPD_EXPECT_FALSE(DecodeDnsName(packet, 0, decoded, consumed));
+}
+
+IPD_TEST(DnsNameDecodeRejectsALabelRunningPastTheBuffer) {
+  const std::vector<std::uint8_t> packet = {10, 'a', 'b', 'c'};  // claims 10, has 3
+  std::string decoded;
+  std::size_t consumed = 0;
+  IPD_EXPECT_FALSE(DecodeDnsName(packet, 0, decoded, consumed));
+}
+
 IPD_TEST_MAIN("transport")
