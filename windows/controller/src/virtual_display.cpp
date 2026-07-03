@@ -78,3 +78,22 @@ SwDeviceCloseFn CloseFn() {
   }();
   return fn;
 }
+
+struct CreationContext {
+  HANDLE event = nullptr;
+  HRESULT result = E_FAIL;
+};
+
+void CALLBACK OnDeviceCreated(HSWDEVICE, HRESULT create_result, PVOID context, PCWSTR) {
+  auto* ctx = static_cast<CreationContext*>(context);
+  if (ctx == nullptr) return;
+  ctx->result = create_result;
+  if (ctx->event != nullptr) SetEvent(ctx->event);
+}
+
+std::string Narrow(const std::wstring& text) {
+  std::string out;
+  out.reserve(text.size());
+  for (wchar_t c : text) out.push_back(static_cast<char>(c < 128 ? c : '?'));
+  return out;
+}
