@@ -29,3 +29,8 @@ const wchar_t* SurfaceName(std::uint32_t instance) {
   NameBuffer() = L"Global\\iPadDisplaySurface" + std::to_wstring(instance);
   return NameBuffer().c_str();
 }
+
+const wchar_t* ControlName(std::uint32_t instance) {
+  NameBuffer() = L"Global\\iPadDisplayControl" + std::to_wstring(instance);
+  return NameBuffer().c_str();
+}
