@@ -142,3 +142,35 @@ void SwapChainProcessor::Start() {
   ResetEvent(terminate_event_);
   thread_ = std::thread(&SwapChainProcessor::Run, this);
 }
+
+void SwapChainProcessor::Stop() {
+  if (!running_.exchange(false)) return;
+  SetEvent(terminate_event_);
+  if (thread_.joinable()) thread_.join();
+  publisher_.Shutdown();
+}
+
+void SwapChainProcessor::Run() {
+  // IddCx asks drivers to run this on a thread registered with the multimedia
+  // class scheduler. Without it the thread is scheduled as ordinary work and
+  // frame delivery becomes visibly uneven under load.
+  DWORD task_index = 0;
+  HANDLE avrt_handle = AvSetMmThreadCharacteristicsW(L"Distribution", &task_index);
+
+  const HRESULT init = publisher_.Initialize(device_, 0, width_, height_, refresh_hz_,
+                                             DXGI_FORMAT_B8G8R8A8_UNORM);
+  if (FAILED(init)) {
+    // Without the shared surface there is nothing for the host to read. The
+    // display still exists and Windows still composites to it, so the failure
+    // is reported rather than being allowed to bring down the driver.
+    if (avrt_handle != nullptr) AvRevertMmThreadCharacteristics(avrt_handle);
+    return;
+  }
+
+  while (running_.load()) {
+    if (!ProcessOneFrame()) break;
+  }
+
+  publisher_.Shutdown();
+  if (avrt_handle != nullptr) AvRevertMmThreadCharacteristics(avrt_handle);
+}
