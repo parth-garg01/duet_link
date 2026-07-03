@@ -129,3 +129,33 @@ void SessionStateMachine::SetStateChangeCallback(StateChangeCallback callback) {
   std::lock_guard<std::mutex> lock(mutex_);
   callback_ = std::move(callback);
 }
+
+bool SessionStateMachine::Reset() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (state_ != SessionState::kDisconnected) {
+    IPD_WARN(kSubsystem, "refusing to reset while the session is %s", SessionStateName(state_));
+    return false;
+  }
+  disconnect_reason_ = protocol::DisconnectReason::kNormal;
+  disconnect_detail_.clear();
+  record_ = SessionRecord();
+  history_.clear();
+  return true;
+}
+
+protocol::DisconnectReason SessionStateMachine::disconnect_reason() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return disconnect_reason_;
+}
+
+std::string SessionStateMachine::disconnect_detail() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return disconnect_detail_;
+}
+
+std::vector<std::string> SessionStateMachine::history() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return history_;
+}
+
+}  // namespace ipd::controller
