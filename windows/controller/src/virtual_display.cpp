@@ -118,3 +118,37 @@ const char* VirtualDisplayStatusName(VirtualDisplayStatus status) {
   }
   return "unknown";
 }
+
+VirtualDisplayManager::VirtualDisplayManager() = default;
+
+VirtualDisplayManager::~VirtualDisplayManager() { Remove(); }
+
+std::vector<std::wstring> VirtualDisplayManager::EnumerateDisplayDeviceNames() {
+  std::vector<std::wstring> names;
+  DISPLAY_DEVICEW device{};
+  device.cb = sizeof(device);
+  for (DWORD index = 0; EnumDisplayDevicesW(nullptr, index, &device, 0); ++index) {
+    // Only monitors Windows has actually attached to the desktop count. An
+    // inactive adapter entry is not a display the user can drag a window onto.
+    if ((device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0) {
+      names.emplace_back(device.DeviceName);
+    }
+    device.cb = sizeof(device);
+  }
+  return names;
+}
+
+bool VirtualDisplayManager::IsDriverInstalled() {
+  // The driver registers a device interface class when installed. Looking for
+  // the driver's own service key is the cheapest reliable check that does not
+  // need SetupAPI enumeration.
+  HKEY key = nullptr;
+  const LSTATUS status =
+      RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\iPadDisplayIdd", 0,
+                    KEY_READ, &key);
+  if (status == ERROR_SUCCESS) {
+    RegCloseKey(key);
+    return true;
+  }
+  return false;
+}
