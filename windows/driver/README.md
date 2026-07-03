@@ -74,3 +74,61 @@ Test signing weakens a real security boundary. Turn it off (`bcdedit /set
 testsigning off`) when you are finished. For anything beyond a development
 machine the driver needs a genuine Extended Validation certificate and
 attestation signing through the Microsoft Partner Center.
+
+## Installing
+
+`tools/install_driver.ps1` wraps this. By hand:
+
+```powershell
+pnputil /add-driver ipaddisplay.inf /install
+```
+
+To remove:
+
+```powershell
+pnputil /enum-drivers                  # find the oemNN.inf name
+pnputil /delete-driver oemNN.inf /uninstall /force
+```
+
+## Checking it worked
+
+```powershell
+.\ipaddisplay-host.exe --check
+```
+
+The virtual display driver section reports whether the service key exists. If it
+does not, the driver is not installed and the controller will say so instead of
+attempting to create a display.
+
+## The shared surface contract
+
+`src/shared_surface.h` and
+`windows/capture/include/ipd/capture/iddcx_frame_source.h` describe the same
+memory from the two sides. **They must be changed together.** Both carry
+`kSharedControlVersion`, and both refuse to proceed when the versions disagree,
+so a mismatch produces a clear message rather than corrupted frames.
+
+Three named objects are published, all restricted to the interactive user and
+the local system:
+
+| Name | What it is |
+|---|---|
+| `Global\iPadDisplaySurface0` | the shared texture, opened by name |
+| `Global\iPadDisplayControl0` | shared memory holding `SharedControlBlock` |
+| `Global\iPadDisplayFrame0` | auto reset event, signalled per new frame |
+
+The keyed mutex handshake: the driver holds key 0 while writing and releases
+with key 1 to hand over. The consumer takes key 1, copies, and releases with
+key 0. Neither side ever blocks for longer than one frame. If the consumer falls
+behind, the driver takes the surface back and counts a dropped frame rather than
+stalling the Windows compositor.
+
+## Known limitations
+
+- One virtual display per host. The named objects are already suffixed with an
+  instance number so this can be lifted without a protocol change.
+- The advertised mode list is compiled in rather than negotiated with the
+  client. A client asking for a mode outside it is granted the nearest smaller
+  one by the controller, and told which mode it got.
+- HDR and variable refresh rate are not implemented. Both are listed as post
+  MVP work in the product plan.
