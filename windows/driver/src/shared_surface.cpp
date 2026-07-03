@@ -39,3 +39,19 @@ const wchar_t* FrameEventName(std::uint32_t instance) {
   NameBuffer() = L"Global\\iPadDisplayFrame" + std::to_wstring(instance);
   return NameBuffer().c_str();
 }
+
+SharedSurfacePublisher::~SharedSurfacePublisher() { Shutdown(); }
+
+bool SharedSurfacePublisher::BuildSecurityAttributes(SECURITY_ATTRIBUTES& attributes,
+                                                     PSECURITY_DESCRIPTOR& descriptor) {
+  descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(kSecurityDescriptor,
+                                                            SDDL_REVISION_1, &descriptor,
+                                                            nullptr)) {
+    return false;
+  }
+  attributes.nLength = sizeof(SECURITY_ATTRIBUTES);
+  attributes.lpSecurityDescriptor = descriptor;
+  attributes.bInheritHandle = FALSE;
+  return true;
+}
