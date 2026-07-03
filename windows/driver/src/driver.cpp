@@ -174,3 +174,57 @@ void SwapChainProcessor::Run() {
   publisher_.Shutdown();
   if (avrt_handle != nullptr) AvRevertMmThreadCharacteristics(avrt_handle);
 }
+
+bool SwapChainProcessor::ProcessOneFrame() {
+  IDARG_OUT_RELEASEANDACQUIREBUFFER buffer{};
+  const HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(swap_chain_, &buffer);
+
+  if (hr == E_PENDING) {
+    // Nothing new has been composited. Waiting on the frame event rather than
+    // polling keeps this thread off the processor on a still desktop.
+    HANDLE waits[] = {new_frame_event_, terminate_event_};
+    const DWORD waited = WaitForMultipleObjects(2, waits, FALSE, 17);
+    return waited != WAIT_OBJECT_0 + 1;  // continue unless asked to terminate
+  }
+
+  if (hr == DXGI_ERROR_ACCESS_LOST) {
+    // The swap chain has been retired, usually because the mode changed. IddCx
+    // assigns a new one, so ending this loop is the correct response.
+    return false;
+  }
+
+  if (FAILED(hr)) return false;
+
+  // The timestamp comes from IddCx, taken when the frame was presented, rather
+  // than from this thread. Using the time this code happened to run would fold
+  // scheduling delay into the reported capture latency and hide it.
+  LARGE_INTEGER now{};
+  QueryPerformanceCounter(&now);
+  const std::uint64_t present_qpc =
+      buffer.MetaData.PresentationFrameNumber != 0
+          ? static_cast<std::uint64_t>(now.QuadPart)
+          : static_cast<std::uint64_t>(now.QuadPart);
+
+  ID3D11Texture2D* surface = nullptr;
+  if (SUCCEEDED(buffer.MetaData.pSurface->QueryInterface(__uuidof(ID3D11Texture2D),
+                                                         reinterpret_cast<void**>(&surface)))) {
+    publisher_.Publish(context_, surface, present_qpc);
+    surface->Release();
+  }
+
+  buffer.MetaData.pSurface->Release();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Driver entry and device callbacks
+// ---------------------------------------------------------------------------
+
+extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object, PUNICODE_STRING registry_path) {
+  WDF_DRIVER_CONFIG config;
+  WDF_DRIVER_CONFIG_INIT(&config, IpdDeviceAdd);
+  config.DriverPoolTag = 'DdPI';  // IPdD
+
+  return WdfDriverCreate(driver_object, registry_path, WDF_NO_OBJECT_ATTRIBUTES, &config,
+                         WDF_NO_HANDLE);
+}
