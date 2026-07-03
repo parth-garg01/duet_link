@@ -152,3 +152,136 @@ bool VirtualDisplayManager::IsDriverInstalled() {
   }
   return false;
 }
+
+std::string VirtualDisplayManager::DriverStatusDescription() {
+  if (CreateFn() == nullptr) {
+    return "This version of Windows does not provide the software device API, which is "
+           "required to create a virtual display. Windows 10 version 1607 or later is needed.";
+  }
+  if (!IsDriverInstalled()) {
+    return "The iPadDisplay indirect display driver is not installed, so Windows has no way to "
+           "create a second monitor. Run tools/install_driver.ps1 as an administrator, then "
+           "start the application again. Until then the iPad can connect but no display will "
+           "appear.";
+  }
+  return "The indirect display driver is installed.";
+}
+
+bool VirtualDisplayManager::Create(const VirtualDisplayConfig& config, std::uint32_t timeout_ms) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sw_device_handle_ != nullptr) {
+      IPD_WARN(kSubsystem, "a virtual display already exists, removing it first");
+    }
+    config_ = config;
+    last_error_.clear();
+  }
+  Remove();
+
+  auto create_fn = CreateFn();
+  if (create_fn == nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ = DriverStatusDescription();
+    status_.store(VirtualDisplayStatus::kDriverNotInstalled);
+    IPD_ERROR(kSubsystem, "%s", last_error_.c_str());
+    return false;
+  }
+
+  if (!IsDriverInstalled()) {
+    // Reported before attempting creation, because the failure mode otherwise
+    // is a device node with no driver, which is far harder to diagnose.
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ = DriverStatusDescription();
+    status_.store(VirtualDisplayStatus::kDriverNotInstalled);
+    IPD_ERROR(kSubsystem, "%s", last_error_.c_str());
+    return false;
+  }
+
+  status_.store(VirtualDisplayStatus::kCreating);
+  const auto displays_before = EnumerateDisplayDeviceNames();
+
+  CreationContext context;
+  context.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (context.event == nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ = "Could not create a synchronization event.";
+    status_.store(VirtualDisplayStatus::kCreationFailed);
+    return false;
+  }
+
+  const std::wstring description = Widen(config.friendly_name);
+
+  // Multi strings are double null terminated. Building this by hand is
+  // error prone, so it is done in one place with the terminator explicit.
+  std::vector<wchar_t> hardware_ids;
+  hardware_ids.insert(hardware_ids.end(), kHardwareId, kHardwareId + wcslen(kHardwareId));
+  hardware_ids.push_back(L'\0');
+  hardware_ids.push_back(L'\0');
+
+  SW_DEVICE_CREATE_INFO_LOCAL info{};
+  info.cbSize = sizeof(info);
+  info.pszInstanceId = kInstanceId;
+  info.pszzHardwareIds = hardware_ids.data();
+  info.pszzCompatibleIds = hardware_ids.data();
+  info.pContainerId = nullptr;
+  // DriverRequired is deliberate. Without it Windows would happily create a
+  // device node with no driver, no monitor would appear, and the failure would
+  // look like a graphics problem instead of a missing driver.
+  info.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesSilentInstall |
+                         SWDeviceCapabilitiesDriverRequired;
+  info.pszDeviceDescription = description.c_str();
+
+  HSWDEVICE handle = nullptr;
+  const HRESULT hr = create_fn(kEnumeratorName, L"HTREE\\ROOT\\0", &info, 0, nullptr,
+                               OnDeviceCreated, &context, &handle);
+
+  if (FAILED(hr)) {
+    CloseHandle(context.event);
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ = "SwDeviceCreate failed: " + ipd::common::FormatSystemError(hr);
+    status_.store(VirtualDisplayStatus::kCreationFailed);
+    IPD_ERROR(kSubsystem, "%s", last_error_.c_str());
+    return false;
+  }
+
+  const DWORD waited = WaitForSingleObject(context.event, timeout_ms);
+  CloseHandle(context.event);
+
+  if (waited != WAIT_OBJECT_0 || FAILED(context.result)) {
+    if (CloseFn() != nullptr && handle != nullptr) CloseFn()(handle);
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ = waited != WAIT_OBJECT_0
+                      ? "Windows did not finish creating the virtual display device in time."
+                      : "Windows reported a device creation failure: " +
+                            ipd::common::FormatSystemError(context.result);
+    status_.store(VirtualDisplayStatus::kCreationFailed);
+    IPD_ERROR(kSubsystem, "%s", last_error_.c_str());
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sw_device_handle_ = handle;
+  }
+
+  // The device existing is not the same as the monitor existing. Windows loads
+  // the driver, the driver reports a monitor, and only then does the display
+  // appear. Claiming success before that would be exactly the sort of false
+  // claim the requirements forbid.
+  if (!WaitForNewDisplay(displays_before, timeout_ms)) {
+    Remove();
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_error_ =
+        "The virtual display device was created but Windows never reported a new monitor. The "
+        "indirect display driver may have failed to start. Check Device Manager under Display "
+        "adapters for a warning on the iPadDisplay device.";
+    status_.store(VirtualDisplayStatus::kCreationFailed);
+    IPD_ERROR(kSubsystem, "%s", last_error_.c_str());
+    return false;
+  }
+
+  status_.store(VirtualDisplayStatus::kActive);
+  IPD_INFO(kSubsystem, "virtual display active device=%s %ux%u@%uHz",
+           Narrow(display_device_name()).c_str(), config.width, config.height, config.refresh_hz);
+  return true;
+}
