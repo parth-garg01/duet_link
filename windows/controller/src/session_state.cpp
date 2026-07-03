@@ -85,3 +85,31 @@ bool SessionStateMachine::TransitionTo(SessionState next, const std::string& rea
   if (callback) callback(previous, next, reason);
   return true;
 }
+
+void SessionStateMachine::Fail(protocol::DisconnectReason reason, const std::string& detail) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // The first failure is the interesting one. A later cascade of errors
+    // should not overwrite the reason the session actually ended.
+    if (disconnect_reason_ == protocol::DisconnectReason::kNormal) {
+      disconnect_reason_ = reason;
+      disconnect_detail_ = detail;
+      record_.disconnect_reason = reason;
+      record_.disconnect_detail = detail;
+    }
+    ++record_.errors;
+  }
+
+  IPD_WARN(kSubsystem, "session failing reason=%s detail=%s",
+           protocol::DisconnectReasonName(reason), detail.c_str());
+  TransitionTo(SessionState::kDisconnecting, protocol::DisconnectReasonName(reason));
+}
+
+SessionState SessionStateMachine::state() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return state_;
+}
+
+bool SessionStateMachine::IsActive() const {
+  return state() != SessionState::kDisconnected;
+}
