@@ -36,3 +36,40 @@ CopyFiles = UMDriverCopy
 
 [iPadDisplay_Install.hw]
 AddReg = iPadDisplay_HardwareDeviceSettings
+
+[iPadDisplay_Install.Services]
+AddService = iPadDisplayIdd, 0x00000002, iPadDisplay_Service
+
+; The controller looks for this service key to decide whether the driver is
+; installed. Renaming the service requires the matching change in
+; VirtualDisplayManager::IsDriverInstalled.
+[iPadDisplay_Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ipaddisplay.dll
+
+[iPadDisplay_HardwareDeviceSettings]
+HKR,, "UpperFilters", 0x00010000, "IndirectKmd"
+
+[UMDriverCopy]
+ipaddisplay.dll
+
+[iPadDisplay_Install.Wdf]
+UmdfService              = iPadDisplay, iPadDisplay_UMDF_Install
+UmdfServiceOrder         = iPadDisplay
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfFileObjectPolicy     = AllowNullAndUnknownFileObjects
+UmdfMethodNeitherAction  = Copy
+
+[iPadDisplay_UMDF_Install]
+UmdfLibraryVersion = $UMDFVERSION$
+ServiceBinary      = %13%\ipaddisplay.dll
+UmdfExtensions     = IddCx0102
+
+[Strings]
+ManufacturerName = "iPadDisplay"
+DiskName         = "iPadDisplay Installation Disk"
+DeviceName       = "iPadDisplay Virtual Display"
+ServiceName      = "iPadDisplay Indirect Display Driver"
