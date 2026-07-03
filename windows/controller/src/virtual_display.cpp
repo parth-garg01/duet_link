@@ -97,3 +97,24 @@ std::string Narrow(const std::wstring& text) {
   for (wchar_t c : text) out.push_back(static_cast<char>(c < 128 ? c : '?'));
   return out;
 }
+
+std::wstring Widen(const std::string& text) {
+  std::wstring out;
+  out.reserve(text.size());
+  for (char c : text) out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+  return out;
+}
+
+}  // namespace
+
+const char* VirtualDisplayStatusName(VirtualDisplayStatus status) {
+  switch (status) {
+    case VirtualDisplayStatus::kNotCreated: return "not created";
+    case VirtualDisplayStatus::kCreating: return "creating";
+    case VirtualDisplayStatus::kActive: return "active";
+    case VirtualDisplayStatus::kDriverNotInstalled: return "driver not installed";
+    case VirtualDisplayStatus::kCreationFailed: return "creation failed";
+    case VirtualDisplayStatus::kRemoved: return "removed";
+  }
+  return "unknown";
+}
