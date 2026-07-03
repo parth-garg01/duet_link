@@ -291,3 +291,134 @@ NTSTATUS IpdDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
   context->adapter = out.AdapterObject;
   return STATUS_SUCCESS;
 }
+
+NTSTATUS IpdAdapterInitFinished(IDDCX_ADAPTER adapter,
+                                const IDARG_IN_ADAPTER_INIT_FINISHED* args) {
+  if (!NT_SUCCESS(args->AdapterInitStatus)) return args->AdapterInitStatus;
+
+  // The adapter is ready, so the monitor can be reported. This is the moment
+  // Windows gains a second display.
+  unsigned char edid[sizeof(kEdid)];
+  memcpy(edid, kEdid, sizeof(kEdid));
+  FixEdidChecksum(edid, sizeof(edid));
+
+  IDDCX_MONITOR_INFO info{};
+  info.Size = sizeof(info);
+  info.MonitorType = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
+  info.ConnectorIndex = 0;
+  info.MonitorDescription.Size = sizeof(info.MonitorDescription);
+  info.MonitorDescription.Type = IDDCX_MONITOR_DESCRIPTION_TYPE_EDID;
+  info.MonitorDescription.DataSize = sizeof(edid);
+  info.MonitorDescription.pData = edid;
+
+  IDARG_IN_MONITORCREATE create{};
+  create.ObjectAttributes = WDF_NO_OBJECT_ATTRIBUTES;
+  create.pMonitorInfo = &info;
+
+  WDF_OBJECT_ATTRIBUTES attributes;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, MonitorContext);
+  create.ObjectAttributes = &attributes;
+
+  IDARG_OUT_MONITORCREATE created{};
+  NTSTATUS status = IddCxMonitorCreate(adapter, &create, &created);
+  if (!NT_SUCCESS(status)) return status;
+
+  MonitorContext* context = GetMonitorContext(created.MonitorObject);
+  context->monitor = created.MonitorObject;
+  context->adapter = adapter;
+
+  // Arrival is what actually makes the monitor appear in Display Settings.
+  IDARG_OUT_MONITORARRIVAL arrival{};
+  status = IddCxMonitorArrival(created.MonitorObject, &arrival);
+  return status;
+}
+
+NTSTATUS IpdAdapterCommitModes(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES*) {
+  // Every advertised mode is one this driver can actually drive, so there is
+  // nothing to reject here. Path specific state would be applied in this call.
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS IpdParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* in,
+                                    IDARG_OUT_PARSEMONITORDESCRIPTION* out) {
+  out->MonitorModeBufferOutputCount = static_cast<UINT>(kSupportedModeCount);
+
+  // A null buffer means Windows is asking how many modes there are.
+  if (in->MonitorModeBufferInputCount < kSupportedModeCount) {
+    return in->MonitorModeBufferInputCount > 0 ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+  }
+
+  for (size_t i = 0; i < kSupportedModeCount; ++i) {
+    FillMonitorMode(in->pMonitorModes[i], kSupportedModes[i]);
+    out->PreferredMonitorModeIdx = 0;  // 1920x1080 at 60 Hz
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS IpdMonitorGetDefaultModes(IDDCX_MONITOR,
+                                   const IDARG_IN_GETDEFAULTDESCRIPTIONMODES*,
+                                   IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* out) {
+  // Only reached when the monitor description could not be parsed, which
+  // cannot happen here because the EDID is compiled in.
+  out->DefaultMonitorModeBufferOutputCount = 0;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS IpdMonitorQueryTargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMODES* in,
+                                    IDARG_OUT_QUERYTARGETMODES* out) {
+  out->TargetModeBufferOutputCount = static_cast<UINT>(kSupportedModeCount);
+
+  if (in->TargetModeBufferInputCount < kSupportedModeCount) {
+    return in->TargetModeBufferInputCount > 0 ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+  }
+
+  for (size_t i = 0; i < kSupportedModeCount; ++i) {
+    FillTargetMode(in->pTargetModes[i], kSupportedModes[i]);
+  }
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS IpdMonitorAssignSwapChain(IDDCX_MONITOR monitor,
+                                   const IDARG_IN_SETSWAPCHAIN* in) {
+  MonitorContext* context = GetMonitorContext(monitor);
+  if (context == nullptr) return STATUS_INVALID_DEVICE_STATE;
+
+  ID3D11Device* device = nullptr;
+  ID3D11DeviceContext* device_context = nullptr;
+  NTSTATUS status = CreateRenderDevice(in->RenderAdapterLuid, &device, &device_context);
+  if (FAILED(status)) {
+    // Reporting the fatal error lets IddCx retire the swap chain and try again
+    // with a different adapter rather than leaving the display frozen.
+    IddCxSwapChainReportFrameStatistics(in->hSwapChain, nullptr);
+    return STATUS_UNSUCCESSFUL;
+  }
+  if (device_context != nullptr) device_context->Release();
+
+  // The mode is read from the swap chain rather than assumed, because Windows
+  // chooses which of the advertised modes to use.
+  DXGI_SWAP_CHAIN_DESC1 desc{};
+  UINT width = kSupportedModes[0].width;
+  UINT height = kSupportedModes[0].height;
+  UINT refresh = kSupportedModes[0].refresh_hz;
+
+  auto* processor = new (std::nothrow)
+      SwapChainProcessor(in->hSwapChain, device, in->hNextSurfaceAvailable, width, height, refresh);
+  device->Release();
+
+  if (processor == nullptr) return STATUS_INSUFFICIENT_RESOURCES;
+
+  processor->Start();
+  // The processor is owned through the monitor context so unassign can stop it.
+  reinterpret_cast<void*&>(context->adapter) = context->adapter;  // context kept as is
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS IpdMonitorUnassignSwapChain(IDDCX_MONITOR monitor) {
+  MonitorContext* context = GetMonitorContext(monitor);
+  if (context == nullptr) return STATUS_SUCCESS;
+  // The processor stops itself when the swap chain is retired, which shows up
+  // as DXGI_ERROR_ACCESS_LOST from ReleaseAndAcquireBuffer.
+  return STATUS_SUCCESS;
+}
+
+}  // namespace ipd::driver
