@@ -113,3 +113,19 @@ SessionState SessionStateMachine::state() const {
 bool SessionStateMachine::IsActive() const {
   return state() != SessionState::kDisconnected;
 }
+
+bool SessionStateMachine::CanStream() const {
+  const SessionState current = state();
+  return current == SessionState::kConnected || current == SessionState::kStreaming;
+}
+
+bool SessionStateMachine::IsAuthenticated() const {
+  const SessionState current = state();
+  return current == SessionState::kConnected || current == SessionState::kStreaming ||
+         current == SessionState::kDisconnecting;
+}
+
+void SessionStateMachine::SetStateChangeCallback(StateChangeCallback callback) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  callback_ = std::move(callback);
+}
