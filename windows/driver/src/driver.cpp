@@ -228,3 +228,66 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver_object, PUNICODE_STRING re
   return WdfDriverCreate(driver_object, registry_path, WDF_NO_OBJECT_ATTRIBUTES, &config,
                          WDF_NO_HANDLE);
 }
+
+NTSTATUS IpdDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT device_init) {
+  IDD_CX_CLIENT_CONFIG config;
+  IDD_CX_CLIENT_CONFIG_INIT(&config);
+  config.EvtIddCxAdapterInitFinished = IpdAdapterInitFinished;
+  config.EvtIddCxAdapterCommitModes = IpdAdapterCommitModes;
+  config.EvtIddCxParseMonitorDescription = IpdParseMonitorDescription;
+  config.EvtIddCxMonitorGetDefaultDescriptionModes = IpdMonitorGetDefaultModes;
+  config.EvtIddCxMonitorQueryTargetModes = IpdMonitorQueryTargetModes;
+  config.EvtIddCxMonitorAssignSwapChain = IpdMonitorAssignSwapChain;
+  config.EvtIddCxMonitorUnassignSwapChain = IpdMonitorUnassignSwapChain;
+
+  NTSTATUS status = IddCxDeviceInitConfig(device_init, &config);
+  if (!NT_SUCCESS(status)) return status;
+
+  WDF_PNPPOWER_EVENT_CALLBACKS power_callbacks;
+  WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power_callbacks);
+  power_callbacks.EvtDeviceD0Entry = IpdDeviceD0Entry;
+  WdfDeviceInitSetPnpPowerEventCallbacks(device_init, &power_callbacks);
+
+  WDF_OBJECT_ATTRIBUTES attributes;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, AdapterContext);
+
+  WDFDEVICE device = nullptr;
+  status = WdfDeviceCreate(&device_init, &attributes, &device);
+  if (!NT_SUCCESS(status)) return status;
+
+  status = IddCxDeviceInitialize(device);
+  if (!NT_SUCCESS(status)) return status;
+
+  AdapterContext* context = GetAdapterContext(device);
+  context->device = device;
+  return STATUS_SUCCESS;
+}
+
+NTSTATUS IpdDeviceD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
+  AdapterContext* context = GetAdapterContext(device);
+  if (context == nullptr) return STATUS_INVALID_DEVICE_STATE;
+  if (context->adapter != nullptr) return STATUS_SUCCESS;  // resuming, not starting
+
+  IDDCX_ADAPTER_CAPS caps{};
+  caps.Size = sizeof(caps);
+  caps.MaxMonitorsSupported = 1;  // one iPad per host in this version
+
+  caps.EndPointDiagnostics.Size = sizeof(caps.EndPointDiagnostics);
+  caps.EndPointDiagnostics.GammaSupport = IDDCX_FEATURE_IMPLEMENTATION_NONE;
+  caps.EndPointDiagnostics.TransmissionType = IDDCX_TRANSMISSION_TYPE_WIRELESS_OTHER;
+  caps.EndPointDiagnostics.pEndPointFriendlyName = L"iPadDisplay";
+  caps.EndPointDiagnostics.pEndPointManufacturerName = L"iPadDisplay";
+  caps.EndPointDiagnostics.pEndPointModelName = L"Virtual Display";
+
+  IDARG_IN_ADAPTER_INIT init{};
+  init.WdfDevice = device;
+  init.pCaps = &caps;
+  init.ObjectAttributes = WDF_NO_OBJECT_ATTRIBUTES;
+
+  IDARG_OUT_ADAPTER_INIT out{};
+  const NTSTATUS status = IddCxAdapterInitAsync(&init, &out);
+  if (!NT_SUCCESS(status)) return status;
+
+  context->adapter = out.AdapterObject;
+  return STATUS_SUCCESS;
+}
