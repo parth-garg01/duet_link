@@ -34,3 +34,8 @@ const wchar_t* ControlName(std::uint32_t instance) {
   NameBuffer() = L"Global\\iPadDisplayControl" + std::to_wstring(instance);
   return NameBuffer().c_str();
 }
+
+const wchar_t* FrameEventName(std::uint32_t instance) {
+  NameBuffer() = L"Global\\iPadDisplayFrame" + std::to_wstring(instance);
+  return NameBuffer().c_str();
+}
