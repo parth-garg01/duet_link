@@ -285,3 +285,63 @@ bool VirtualDisplayManager::Create(const VirtualDisplayConfig& config, std::uint
            Narrow(display_device_name()).c_str(), config.width, config.height, config.refresh_hz);
   return true;
 }
+
+bool VirtualDisplayManager::WaitForNewDisplay(const std::vector<std::wstring>& before,
+                                              std::uint32_t timeout_ms) {
+  const std::uint64_t deadline = ipd::common::NowMicros() + timeout_ms * 1000ull;
+
+  while (ipd::common::NowMicros() < deadline) {
+    const auto now = EnumerateDisplayDeviceNames();
+    for (const auto& name : now) {
+      if (std::find(before.begin(), before.end(), name) == before.end()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        display_device_name_ = name;
+        return true;
+      }
+    }
+    ipd::common::SleepMicros(100000);
+  }
+  return false;
+}
+
+void VirtualDisplayManager::Remove() {
+  void* handle = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    handle = sw_device_handle_;
+    sw_device_handle_ = nullptr;
+  }
+  if (handle == nullptr) return;
+
+  auto close_fn = CloseFn();
+  if (close_fn != nullptr) {
+    // Closing the handle destroys the software device, which unloads the driver
+    // instance and removes the monitor. Windows moves any windows that were on
+    // it back to the primary display on its own.
+    close_fn(handle);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    display_device_name_.clear();
+  }
+  status_.store(VirtualDisplayStatus::kRemoved);
+  IPD_INFO(kSubsystem, "virtual display removed");
+}
+
+std::wstring VirtualDisplayManager::display_device_name() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return display_device_name_;
+}
+
+VirtualDisplayConfig VirtualDisplayManager::config() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return config_;
+}
+
+std::string VirtualDisplayManager::last_error() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return last_error_;
+}
+
+}  // namespace ipd::controller
