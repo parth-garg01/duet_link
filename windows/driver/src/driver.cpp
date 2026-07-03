@@ -129,3 +129,16 @@ SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN swap_chain, ID3D11Device*
   }
   terminate_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
+
+SwapChainProcessor::~SwapChainProcessor() {
+  Stop();
+  if (terminate_event_ != nullptr) CloseHandle(terminate_event_);
+  if (context_ != nullptr) context_->Release();
+  if (device_ != nullptr) device_->Release();
+}
+
+void SwapChainProcessor::Start() {
+  if (running_.exchange(true)) return;
+  ResetEvent(terminate_event_);
+  thread_ = std::thread(&SwapChainProcessor::Run, this);
+}
