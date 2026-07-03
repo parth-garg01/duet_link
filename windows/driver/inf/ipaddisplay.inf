@@ -1,0 +1,38 @@
+; iPadDisplay indirect display driver
+;
+; Installs the UMDF driver that creates the virtual monitor. The hardware id
+; here must match the one the controller passes to SwDeviceCreate, otherwise
+; Windows creates a device node with no driver and no display appears.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = ipaddisplay.cat
+DriverVer   = 01/01/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard, NT$ARCH$.10.0...16299
+
+; Windows 10 version 1709 is the minimum: IddCx 1.2 and the software device
+; API used by the controller both require it.
+[Standard.NT$ARCH$.10.0...16299]
+%DeviceName% = iPadDisplay_Install, Root\iPadDisplay
+
+[SourceDisksFiles]
+ipaddisplay.dll = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[DestinationDirs]
+DefaultDestDir      = 13
+UMDriverCopy        = 13
+
+[iPadDisplay_Install]
+CopyFiles = UMDriverCopy
+
+[iPadDisplay_Install.hw]
+AddReg = iPadDisplay_HardwareDeviceSettings
