@@ -83,3 +83,49 @@ void FillMonitorMode(IDDCX_MONITOR_MODE& mode, const DisplayMode& source) {
   mode.MonitorVideoSignalInfo.pixelRate =
       static_cast<UINT64>(source.width) * source.height * source.refresh_hz;
 }
+
+// Creates a Direct3D device on the adapter IddCx nominated. Using any other
+// adapter would force every frame across the bus.
+HRESULT CreateRenderDevice(LUID adapter_luid, ID3D11Device** out_device,
+                           ID3D11DeviceContext** out_context) {
+  IDXGIFactory5* factory = nullptr;
+  HRESULT hr = CreateDXGIFactory2(0, __uuidof(IDXGIFactory5), reinterpret_cast<void**>(&factory));
+  if (FAILED(hr)) return hr;
+
+  IDXGIAdapter1* adapter = nullptr;
+  hr = factory->EnumAdapterByLuid(adapter_luid, __uuidof(IDXGIAdapter1),
+                                  reinterpret_cast<void**>(&adapter));
+  factory->Release();
+  if (FAILED(hr)) return hr;
+
+  const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+  D3D_FEATURE_LEVEL achieved{};
+  hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                         D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                         static_cast<UINT>(sizeof(levels) / sizeof(levels[0])), D3D11_SDK_VERSION,
+                         out_device, &achieved, out_context);
+  adapter->Release();
+  return hr;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// SwapChainProcessor
+// ---------------------------------------------------------------------------
+
+SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN swap_chain, ID3D11Device* device,
+                                       HANDLE new_frame_event, UINT width, UINT height,
+                                       UINT refresh_hz)
+    : swap_chain_(swap_chain),
+      device_(device),
+      new_frame_event_(new_frame_event),
+      width_(width),
+      height_(height),
+      refresh_hz_(refresh_hz) {
+  if (device_ != nullptr) {
+    device_->AddRef();
+    device_->GetImmediateContext(&context_);
+  }
+  terminate_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
