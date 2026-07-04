@@ -238,3 +238,28 @@ bool DuplicationFrameSource::AcquireFrame(Frame& out, std::uint32_t timeout_ms) 
   frames_acquired_.fetch_add(1);
   return true;
 }
+
+void DuplicationFrameSource::Stop() {
+  running_.store(false);
+  if (holding_frame_ && duplication_) {
+    duplication_->ReleaseFrame();
+    holding_frame_ = false;
+  }
+  duplication_.Reset();
+  frame_texture_.Reset();
+  context_.reset();
+}
+
+FrameSourceStats DuplicationFrameSource::stats() const {
+  FrameSourceStats s;
+  s.frames_acquired = frames_acquired_.load();
+  s.frames_duplicate = frames_duplicate_.load();
+  s.acquire_timeouts = acquire_timeouts_.load();
+  s.errors = errors_.load();
+  s.average_acquire_us = acquire_latency_.Snapshot().mean_us;
+  return s;
+}
+
+}  // namespace ipd::capture
+
+#endif  // IPD_HAVE_D3D11
