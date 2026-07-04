@@ -102,4 +102,73 @@ IPD_TEST(SyntheticSourceFrameIdsIncreaseByOne) {
   source.Stop();
 }
 
+IPD_TEST(SyntheticSourcePacesToTheRequestedRefreshRate) {
+  // Without pacing the source would run as fast as the consumer, which would
+  // make every latency measurement downstream meaningless.
+  SyntheticFrameSource source;
+  FrameSourceConfig config = SmallConfig();
+  config.refresh_hz = 60;
+  source.Start(config);
+
+  const std::uint64_t start = ipd::common::NowMicros();
+  int captured = 0;
+  for (int i = 0; i < 30; ++i) {
+    Frame frame;
+    if (source.AcquireFrame(frame, 200)) ++captured;
+  }
+  const std::uint64_t elapsed_us = ipd::common::NowMicros() - start;
+  source.Stop();
+
+  IPD_EXPECT_TRUE(captured >= 25);
+  // Thirty frames at sixty per second is about half a second. Generous bounds,
+  // because this is checking that pacing exists rather than that it is exact.
+  IPD_EXPECT_TRUE(elapsed_us > 300000);
+  IPD_EXPECT_TRUE(elapsed_us < 1500000);
+}
+
+IPD_TEST(SyntheticSourceEmbedsAReadableFrameCounter) {
+  // The counter is what lets an end to end test match a rendered frame back to
+  // the frame that produced it, so it has to survive a round trip unchanged.
+  SyntheticFrameSource source;
+  source.Start(SmallConfig());
+
+  for (int i = 0; i < 5; ++i) {
+    Frame frame;
+    if (!source.AcquireFrame(frame, 200)) continue;
+
+    std::uint32_t decoded_id = 0;
+    IPD_EXPECT_TRUE(SyntheticFrameSource::ReadEmbeddedFrameId(
+        frame.pixels.data(), frame.width, frame.height, frame.pitch, decoded_id));
+    IPD_EXPECT_EQ(decoded_id, frame.frame_id);
+  }
+  source.Stop();
+}
+
+IPD_TEST(SyntheticSourceCounterSurvivesModerateNoise) {
+  // Standing in for compression artifacts. The counter blocks are sampled at
+  // their centres precisely so that edge noise does not flip a bit.
+  SyntheticFrameSource source;
+  source.Start(SmallConfig());
+
+  Frame frame;
+  if (!source.AcquireFrame(frame, 500)) {
+    Skip("no frame was produced");
+    return;
+  }
+
+  std::uint32_t state = 4242;
+  for (std::size_t i = 0; i < frame.pixels.size(); ++i) {
+    state = state * 1103515245u + 12345u;
+    const int noise = static_cast<int>((state >> 16) % 61) - 30;
+    const int value = static_cast<int>(frame.pixels[i]) + noise;
+    frame.pixels[i] = static_cast<std::uint8_t>(value < 0 ? 0 : (value > 255 ? 255 : value));
+  }
+
+  std::uint32_t decoded_id = 0;
+  SyntheticFrameSource::ReadEmbeddedFrameId(frame.pixels.data(), frame.width, frame.height,
+                                            frame.pitch, decoded_id);
+  IPD_EXPECT_EQ(decoded_id, frame.frame_id);
+  source.Stop();
+}
+
 IPD_TEST_MAIN("pipeline")
