@@ -688,3 +688,120 @@ bool MfH264Encoder::UploadCpuFrame(const capture::Frame& frame,
   out = upload_ring_[slot];
   return true;
 }
+
+bool MfH264Encoder::SubmitTexture(ID3D11Texture2D* texture, std::uint64_t timestamp_100ns) {
+  capture::ComRef<IMFMediaBuffer> buffer;
+  HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), texture, 0, FALSE,
+                                         buffer.GetAddressOf());
+  if (FAILED(hr)) return false;
+
+  capture::ComRef<IMFSample> sample;
+  if (FAILED(MFCreateSample(sample.GetAddressOf()))) return false;
+  sample->AddBuffer(buffer.Get());
+  sample->SetSampleTime(static_cast<LONGLONG>(timestamp_100ns));
+  sample->SetSampleDuration(static_cast<LONGLONG>(frame_duration_100ns_));
+
+  if (keyframe_requested_.exchange(false)) {
+    sample->SetUINT32(MFSampleExtension_CleanPoint, 1);
+    if (codec_api_) {
+      // Ask the encoder for an immediate IDR rather than waiting for the GOP.
+      VARIANT v = MakeU32(1);
+      const GUID force_keyframe = CODECAPI_AVEncVideoForceKeyFrame;
+      codec_api_->SetValue(&force_keyframe, &v);
+    }
+    frames_since_keyframe_ = 0;
+  }
+
+  hr = transform_->ProcessInput(input_stream_id_, sample.Get(), 0);
+  if (hr == MF_E_NOTACCEPTING) {
+    // The encoder still has output pending. Draining and retrying once is the
+    // correct response; dropping immediately would lose a frame unnecessarily.
+    return false;
+  }
+  return SUCCEEDED(hr);
+}
+
+void MfH264Encoder::PumpEvents(std::uint32_t timeout_ms) {
+  if (!event_generator_) return;
+
+  const std::uint64_t deadline_us =
+      ipd::common::NowMicros() + static_cast<std::uint64_t>(timeout_ms) * 1000ull;
+
+  for (;;) {
+    capture::ComRef<IMFMediaEvent> event;
+    // Never a blocking GetEvent. Blocking here would tie the encode thread to
+    // an encoder that has stopped producing, and a stalled thread looks exactly
+    // like a hang to the user.
+    const HRESULT hr = event_generator_->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.GetAddressOf());
+
+    if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+      if (ipd::common::NowMicros() >= deadline_us) return;
+      ipd::common::SleepMicros(200);
+      continue;
+    }
+    if (FAILED(hr)) {
+      IPD_DEBUG(kSubsystem, "GetEvent failed: %s", ipd::common::FormatSystemError(hr).c_str());
+      return;
+    }
+
+    MediaEventType type = MEUnknown;
+    if (FAILED(event->GetType(&type))) continue;
+
+    switch (type) {
+      case METransformNeedInput:
+        pending_input_requests_.fetch_add(1);
+        input_credit_cv_.notify_one();
+        break;
+      case METransformHaveOutput:
+        CollectOneOutput();
+        break;
+      case METransformDrainComplete:
+        return;
+      case MEError:
+        IPD_WARN(kSubsystem, "the encoder reported an error event");
+        errors_.fetch_add(1);
+        break;
+      default:
+        IPD_DEBUG(kSubsystem, "encoder event %lu", static_cast<unsigned long>(type));
+        break;
+    }
+
+    if (ipd::common::NowMicros() >= deadline_us) return;
+  }
+}
+
+void MfH264Encoder::EventLoop() {
+  IPD_DEBUG(kSubsystem, "encoder event thread started");
+
+  while (event_thread_running_.load()) {
+    // A short slice rather than an indefinite wait, so shutdown is prompt.
+    // PumpEvents does the real work: banking input requests and collecting
+    // output the moment the encoder announces it.
+    PumpEvents(5);
+  }
+
+  IPD_DEBUG(kSubsystem, "encoder event thread finished");
+}
+
+bool MfH264Encoder::AcquireInputCredit(std::uint32_t timeout_ms) {
+  // The fast path: the event thread has already banked a request.
+  int available = pending_input_requests_.load();
+  while (available > 0) {
+    if (pending_input_requests_.compare_exchange_weak(available, available - 1)) return true;
+  }
+
+  // Nothing banked yet. Wait briefly rather than either spinning or giving up
+  // at once: the encoder usually asks for the next frame within a millisecond
+  // of taking the previous one.
+  std::unique_lock<std::mutex> lock(input_credit_mutex_);
+  const bool signalled = input_credit_cv_.wait_for(
+      lock, std::chrono::milliseconds(timeout_ms),
+      [this] { return pending_input_requests_.load() > 0 || !event_thread_running_.load(); });
+  if (!signalled) return false;
+
+  available = pending_input_requests_.load();
+  while (available > 0) {
+    if (pending_input_requests_.compare_exchange_weak(available, available - 1)) return true;
+  }
+  return false;
+}
