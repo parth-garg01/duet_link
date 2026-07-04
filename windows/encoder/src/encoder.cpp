@@ -36,3 +36,58 @@ std::unique_ptr<Encoder> CreateEncoder(const EncoderConfig& config) {
   return nullptr;
 #endif
 }
+
+std::vector<EncoderCapability> EnumerateEncoders() {
+  std::vector<EncoderCapability> result;
+
+#if defined(IPD_HAVE_MEDIA_FOUNDATION) && defined(IPD_HAVE_D3D11)
+  if (!MediaFoundationScope::Initialize()) return result;
+
+  struct Query {
+    const GUID& subtype;
+    protocol::CodecId codec;
+  };
+  const Query queries[] = {{MFVideoFormat_H264, protocol::CodecId::kH264},
+                           {MFVideoFormat_HEVC, protocol::CodecId::kHevc}};
+
+  for (const auto& query : queries) {
+    for (int pass = 0; pass < 2; ++pass) {
+      const bool hardware = (pass == 0);
+      MFT_REGISTER_TYPE_INFO output_type{MFMediaType_Video, query.subtype};
+      IMFActivate** activates = nullptr;
+      UINT32 count = 0;
+      const UINT32 flags =
+          (hardware ? MFT_ENUM_FLAG_HARDWARE : MFT_ENUM_FLAG_SYNCMFT) | MFT_ENUM_FLAG_SORTANDFILTER;
+
+      if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &output_type, &activates,
+                           &count))) {
+        continue;
+      }
+
+      for (UINT32 i = 0; i < count; ++i) {
+        wchar_t* friendly_name = nullptr;
+        UINT32 name_len = 0;
+        activates[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendly_name, &name_len);
+
+        EncoderCapability capability;
+        capability.hardware = hardware;
+        capability.codec = query.codec;
+        if (friendly_name != nullptr) {
+          for (UINT32 c = 0; c < name_len; ++c) {
+            capability.name.push_back(
+                static_cast<char>(friendly_name[c] < 128 ? friendly_name[c] : '?'));
+          }
+          CoTaskMemFree(friendly_name);
+        }
+        result.push_back(std::move(capability));
+        activates[i]->Release();
+      }
+      if (activates != nullptr) CoTaskMemFree(activates);
+    }
+  }
+#endif
+
+  return result;
+}
+
+}  // namespace ipd::encoder
