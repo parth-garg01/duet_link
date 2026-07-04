@@ -1,0 +1,144 @@
+#include "ipd/capture/d3d11_context.h"
+
+#if defined(IPD_HAVE_D3D11)
+
+#include <dxgi1_2.h>
+
+#include "ipd/common/log.h"
+
+namespace ipd::capture {
+namespace {
+
+constexpr const char* kSubsystem = "d3d11";
+
+std::string Narrow(const std::wstring& text) {
+  std::string out;
+  out.reserve(text.size());
+  for (wchar_t c : text) out.push_back(static_cast<char>(c < 128 ? c : '?'));
+  return out;
+}
+
+}  // namespace
+
+D3D11Context::~D3D11Context() { Destroy(); }
+
+bool D3D11Context::Create(std::uint32_t adapter_index) {
+  Destroy();
+
+  ComRef<IDXGIFactory1> factory;
+  HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                                  reinterpret_cast<void**>(factory.GetAddressOf()));
+  if (FAILED(hr)) {
+    IPD_ERROR(kSubsystem, "CreateDXGIFactory1 failed: %s",
+              ipd::common::FormatSystemError(hr).c_str());
+    return false;
+  }
+
+  hr = factory->EnumAdapters1(adapter_index, adapter_.GetAddressOf());
+  if (FAILED(hr)) {
+    IPD_ERROR(kSubsystem, "no graphics adapter at index %u: %s", adapter_index,
+              ipd::common::FormatSystemError(hr).c_str());
+    return false;
+  }
+
+  DXGI_ADAPTER_DESC1 desc{};
+  if (SUCCEEDED(adapter_->GetDesc1(&desc))) {
+    adapter_name_ = desc.Description;
+  }
+
+  // BGRA support is required because the display pipeline produces BGRA and
+  // Direct2D interop needs it. Video support lets the same device back the
+  // Media Foundation encoder, which is the whole point of sharing it.
+  UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+#if defined(_DEBUG)
+  flags |= D3D11_CREATE_DEVICE_DEBUG;
+#endif
+
+  const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                      D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+  D3D_FEATURE_LEVEL achieved = D3D_FEATURE_LEVEL_11_0;
+
+  hr = D3D11CreateDevice(adapter_.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels,
+                         static_cast<UINT>(sizeof(levels) / sizeof(levels[0])), D3D11_SDK_VERSION,
+                         device_.GetAddressOf(), &achieved, context_.GetAddressOf());
+
+  if (FAILED(hr)) {
+    // The debug layer is not installed on most end user machines, so retry
+    // without it rather than failing outright.
+#if defined(_DEBUG)
+    flags &= ~static_cast<UINT>(D3D11_CREATE_DEVICE_DEBUG);
+    hr = D3D11CreateDevice(adapter_.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels,
+                           static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+                           D3D11_SDK_VERSION, device_.GetAddressOf(), &achieved,
+                           context_.GetAddressOf());
+#endif
+  }
+
+  if (FAILED(hr)) {
+    // Video support is not universal on older integrated parts. Losing it means
+    // no hardware encode, which the encoder stage will report separately.
+    flags &= ~static_cast<UINT>(D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
+    hr = D3D11CreateDevice(adapter_.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels,
+                           static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+                           D3D11_SDK_VERSION, device_.GetAddressOf(), &achieved,
+                           context_.GetAddressOf());
+    if (SUCCEEDED(hr)) {
+      IPD_WARN(kSubsystem,
+               "this adapter does not report Direct3D video support, so hardware encoding may "
+               "be unavailable");
+    }
+  }
+
+  if (FAILED(hr)) {
+    IPD_ERROR(kSubsystem, "D3D11CreateDevice failed: %s",
+              ipd::common::FormatSystemError(hr).c_str());
+    Destroy();
+    return false;
+  }
+
+  // Multiple threads touch this device. Without this the runtime is free to
+  // assume single threaded access, and the resulting corruption is very hard
+  // to attribute later.
+  ComRef<ID3D10Multithread> multithread;
+  if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D10Multithread),
+                                        reinterpret_cast<void**>(multithread.GetAddressOf())))) {
+    multithread->SetMultithreadProtected(TRUE);
+  }
+
+  IPD_INFO(kSubsystem, "device created adapter=%s feature_level=0x%04X",
+           Narrow(adapter_name_).c_str(), static_cast<unsigned>(achieved));
+  return true;
+}
+
+void D3D11Context::Destroy() {
+  if (context_) context_->ClearState();
+  context_.Reset();
+  device_.Reset();
+  adapter_.Reset();
+  adapter_name_.clear();
+}
+
+bool D3D11Context::CreateSharedTexture(std::uint32_t width, std::uint32_t height,
+                                       DXGI_FORMAT format, ComRef<ID3D11Texture2D>& out) {
+  if (!device_) return false;
+
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = format;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  desc.CPUAccessFlags = 0;
+  desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+  const HRESULT hr = device_->CreateTexture2D(&desc, nullptr, out.GetAddressOf());
+  if (FAILED(hr)) {
+    IPD_ERROR(kSubsystem, "CreateTexture2D %ux%u %s failed: %s", width, height,
+              DxgiFormatName(format), ipd::common::FormatSystemError(hr).c_str());
+    return false;
+  }
+  return true;
+}
