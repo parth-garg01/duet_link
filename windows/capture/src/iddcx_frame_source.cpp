@@ -291,3 +291,40 @@ bool IddcxFrameSource::AcquireFrame(Frame& out, std::uint32_t timeout_ms) {
   frames_acquired_.fetch_add(1);
   return true;
 }
+
+void IddcxFrameSource::CloseSharedObjects() {
+  if (control_ != nullptr) {
+    UnmapViewOfFile(control_);
+    control_ = nullptr;
+  }
+  if (control_mapping_ != nullptr) {
+    CloseHandle(static_cast<HANDLE>(control_mapping_));
+    control_mapping_ = nullptr;
+  }
+  if (frame_event_ != nullptr) {
+    CloseHandle(static_cast<HANDLE>(frame_event_));
+    frame_event_ = nullptr;
+  }
+}
+
+void IddcxFrameSource::Stop() {
+  running_.store(false);
+  shared_texture_.Reset();
+  frame_texture_.Reset();
+  CloseSharedObjects();
+  context_.reset();
+}
+
+FrameSourceStats IddcxFrameSource::stats() const {
+  FrameSourceStats s;
+  s.frames_acquired = frames_acquired_.load();
+  s.frames_skipped = frames_skipped_.load();
+  s.acquire_timeouts = acquire_timeouts_.load();
+  s.errors = errors_.load();
+  s.average_acquire_us = acquire_latency_.Snapshot().mean_us;
+  return s;
+}
+
+}  // namespace ipd::capture
+
+#endif  // IPD_HAVE_D3D11
