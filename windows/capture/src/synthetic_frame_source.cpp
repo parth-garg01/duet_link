@@ -144,3 +144,54 @@ void SyntheticFrameSource::RenderPattern(std::vector<std::uint8_t>& pixels,
     }
   }
 }
+
+void SyntheticFrameSource::EmbedFrameId(std::vector<std::uint8_t>& pixels,
+                                        std::uint32_t frame_id) const {
+  const std::uint32_t width = config_.width;
+  const std::uint32_t pitch = width * 4;
+
+  for (std::uint32_t bit = 0; bit < kCounterBits; ++bit) {
+    const bool set = ((frame_id >> bit) & 1u) != 0;
+    const std::uint8_t value = set ? 255 : 0;
+    const std::uint32_t x0 = bit * kCounterBlockSize;
+    if (x0 + kCounterBlockSize > width) break;
+
+    for (std::uint32_t y = 0; y < kCounterBlockSize; ++y) {
+      std::uint8_t* row = pixels.data() + static_cast<std::size_t>(y) * pitch;
+      for (std::uint32_t x = x0; x < x0 + kCounterBlockSize; ++x) {
+        SetPixel(row, x, value, value, value);
+      }
+    }
+  }
+}
+
+bool SyntheticFrameSource::ReadEmbeddedFrameId(const std::uint8_t* bgra, std::uint32_t width,
+                                               std::uint32_t height, std::uint32_t pitch,
+                                               std::uint32_t& frame_id) {
+  if (bgra == nullptr || height < kCounterBlockSize) return false;
+
+  frame_id = 0;
+  for (std::uint32_t bit = 0; bit < kCounterBits; ++bit) {
+    const std::uint32_t x0 = bit * kCounterBlockSize;
+    if (x0 + kCounterBlockSize > width) break;
+
+    // Sample the centre of each block. The edges are where compression
+    // artifacts land, so reading the middle is what makes this survive H.264.
+    const std::uint32_t sample_x = x0 + kCounterBlockSize / 2;
+    const std::uint32_t sample_y = kCounterBlockSize / 2;
+    const std::uint8_t* pixel = bgra + static_cast<std::size_t>(sample_y) * pitch + sample_x * 4;
+    const int luminance = (pixel[0] + pixel[1] + pixel[2]) / 3;
+    if (luminance > 128) frame_id |= (1u << bit);
+  }
+  return true;
+}
+
+FrameSourceStats SyntheticFrameSource::stats() const {
+  FrameSourceStats s;
+  s.frames_acquired = frames_acquired_.load();
+  s.acquire_timeouts = acquire_timeouts_.load();
+  s.average_acquire_us = generate_latency_.Snapshot().mean_us;
+  return s;
+}
+
+}  // namespace ipd::capture
