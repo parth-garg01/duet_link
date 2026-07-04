@@ -55,3 +55,92 @@ void SyntheticFrameSource::Stop() {
   scratch_.clear();
   scratch_.shrink_to_fit();
 }
+
+bool SyntheticFrameSource::AcquireFrame(Frame& out, std::uint32_t timeout_ms) {
+  if (!running_.load()) return false;
+
+  // Pace to the nominal refresh rate. Without this the source would run as fast
+  // as the encoder can consume, which would make every latency measurement
+  // downstream meaningless.
+  const std::uint64_t now = ipd::common::NowMicros();
+  if (now < next_frame_due_us_) {
+    const std::uint64_t wait_us = next_frame_due_us_ - now;
+    if (wait_us > static_cast<std::uint64_t>(timeout_ms) * 1000ull) {
+      acquire_timeouts_.fetch_add(1);
+      return false;
+    }
+    ipd::common::SleepMicros(wait_us);
+  }
+
+  const std::uint64_t start = ipd::common::NowMicros();
+
+  out.frame_id = next_frame_id_;
+  out.width = config_.width;
+  out.height = config_.height;
+  out.format = FrameFormat::kBgra8;
+  out.pitch = config_.width * 4;
+  out.is_duplicate = false;
+  out.skipped_since_previous = 0;
+
+  RenderPattern(scratch_, next_frame_id_);
+  EmbedFrameId(scratch_, next_frame_id_);
+  out.pixels = scratch_;
+
+  // The timestamp is taken after generation, so it marks when the frame became
+  // available rather than when work on it began. That is the same point the
+  // real backends timestamp, which keeps the numbers comparable.
+  out.capture_us = ipd::common::NowMicros();
+  generate_latency_.Add(out.capture_us - start);
+
+  ++next_frame_id_;
+  next_frame_due_us_ += frame_interval_us_;
+  // If generation fell far behind, resynchronize rather than trying to catch up
+  // by emitting a burst of stale frames.
+  const std::uint64_t after = ipd::common::NowMicros();
+  if (next_frame_due_us_ + frame_interval_us_ < after) next_frame_due_us_ = after;
+
+  frames_acquired_.fetch_add(1);
+  return true;
+}
+
+void SyntheticFrameSource::RenderPattern(std::vector<std::uint8_t>& pixels,
+                                         std::uint32_t frame_id) const {
+  const std::uint32_t width = config_.width;
+  const std::uint32_t height = config_.height;
+  const std::uint32_t pitch = width * 4;
+
+  // A vertical bar sweeping left to right, one full pass every two seconds.
+  const double phase = static_cast<double>(frame_id % 120) / 120.0;
+  const std::uint32_t bar_x = static_cast<std::uint32_t>(phase * static_cast<double>(width));
+  const std::uint32_t bar_width = std::max<std::uint32_t>(width / 40, 8);
+
+  for (std::uint32_t y = 0; y < height; ++y) {
+    std::uint8_t* row = pixels.data() + static_cast<std::size_t>(y) * pitch;
+
+    // Vertical gradient in the background. Banding artifacts from an
+    // over aggressive encoder show up here before anywhere else.
+    const std::uint8_t base =
+        static_cast<std::uint8_t>((static_cast<std::uint32_t>(y) * 200) / (height ? height : 1) + 20);
+
+    for (std::uint32_t x = 0; x < width; ++x) {
+      SetPixel(row, x, base, static_cast<std::uint8_t>(base / 2), 30);
+    }
+
+    // A static checkerboard block in the middle, standing in for fine detail
+    // such as text. Any smearing here is immediately visible.
+    if (y > height / 3 && y < (height * 2) / 3) {
+      const std::uint32_t block_start = width / 3;
+      const std::uint32_t block_end = (width * 2) / 3;
+      for (std::uint32_t x = block_start; x < block_end && x < width; ++x) {
+        const bool light = (((x / 4) + (y / 4)) % 2) == 0;
+        const std::uint8_t v = light ? 235 : 20;
+        SetPixel(row, x, v, v, v);
+      }
+    }
+
+    // The moving bar, drawn last so it sits on top.
+    for (std::uint32_t x = bar_x; x < bar_x + bar_width && x < width; ++x) {
+      SetPixel(row, x, 40, 230, 90);
+    }
+  }
+}
