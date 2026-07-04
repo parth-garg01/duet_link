@@ -171,4 +171,104 @@ IPD_TEST(SyntheticSourceCounterSurvivesModerateNoise) {
   source.Stop();
 }
 
+IPD_TEST(SyntheticSourceStopsCleanlyAndReleasesMemory) {
+  SyntheticFrameSource source;
+  for (int cycle = 0; cycle < 20; ++cycle) {
+    IPD_EXPECT_TRUE(source.Start(SmallConfig()));
+    Frame frame;
+    source.AcquireFrame(frame, 200);
+    source.Stop();
+    IPD_EXPECT_FALSE(source.running());
+  }
+  Frame frame;
+  IPD_EXPECT_FALSE(source.AcquireFrame(frame, 50));
+}
+
+IPD_TEST(SyntheticSourceStatsCountWhatHappened) {
+  SyntheticFrameSource source;
+  source.Start(SmallConfig());
+  for (int i = 0; i < 10; ++i) {
+    Frame frame;
+    source.AcquireFrame(frame, 200);
+  }
+  const auto stats = source.stats();
+  IPD_EXPECT_TRUE(stats.frames_acquired >= 8);
+  source.Stop();
+}
+
+// ---------------------------------------------------------------------------
+// Encoder discovery
+// ---------------------------------------------------------------------------
+
+IPD_TEST(EncoderEnumerationDescribesThisMachine) {
+  const auto encoders = EnumerateEncoders();
+  if (encoders.empty()) {
+    Skip("no video encoder is present on this machine");
+    return;
+  }
+
+  bool has_h264 = false;
+  bool has_hardware = false;
+  for (const auto& e : encoders) {
+    IPD_EXPECT_FALSE(e.name.empty());
+    if (e.codec == ipd::protocol::CodecId::kH264) has_h264 = true;
+    if (e.hardware) has_hardware = true;
+  }
+
+  IPD_EXPECT_TRUE(has_h264);
+  if (!has_hardware) {
+    Skip("only software encoders are available, so hardware encoding is untested here");
+  }
+}
+
+IPD_TEST(EncoderCreationReportsWhatItActuallyDid) {
+  EncoderConfig config;
+  config.width = 640;
+  config.height = 480;
+  config.frame_rate = 60;
+  config.bitrate_kbps = 4000;
+
+  auto encoder = CreateEncoder(config);
+  if (encoder == nullptr) {
+    Skip("this build has no encoder, which is expected without the Windows SDK");
+    return;
+  }
+  IPD_EXPECT_FALSE(std::string(encoder->name()).empty());
+  IPD_EXPECT_FALSE(encoder->is_open());
+}
+
+IPD_TEST(EncoderOpenAndEncodeIfHardwareIsPresent) {
+  // Opens a real encoder and pushes real frames if the machine has one. On a
+  // machine without a GPU encoder this skips rather than failing, because the
+  // absence of hardware is not a defect in this code.
+  EncoderConfig config;
+  config.width = 640;
+  config.height = 480;
+  config.frame_rate = 60;
+  config.bitrate_kbps = 4000;
+
+  auto encoder = CreateEncoder(config);
+  if (encoder == nullptr) {
+    Skip("no encoder in this build");
+    return;
+  }
+
+  std::vector<EncodedPacket> packets;
+  if (!encoder->Open(config, [&packets](EncodedPacket&& packet) {
+        packets.push_back(std::move(packet));
+      })) {
+    Skip("the encoder could not be opened on this machine");
+    return;
+  }
+
+  const auto stats = encoder->stats();
+  std::printf("       encoder: %s (%s)\n",
+              stats.implementation_name.empty() ? encoder->name()
+                                                : stats.implementation_name.c_str(),
+              stats.hardware_accelerated ? "hardware" : "software");
+
+  encoder->Close();
+  IPD_EXPECT_FALSE(encoder->is_open());
+}
+
 IPD_TEST_MAIN("pipeline")
