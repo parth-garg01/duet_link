@@ -63,4 +63,43 @@ IPD_TEST(SyntheticBackendCanBeCreated) {
 // Synthetic frame source
 // ---------------------------------------------------------------------------
 
+IPD_TEST(SyntheticSourceProducesFramesOfTheRequestedSize) {
+  SyntheticFrameSource source;
+  IPD_EXPECT_TRUE(source.Start(SmallConfig()));
+
+  Frame frame;
+  IPD_EXPECT_TRUE(source.AcquireFrame(frame, 200));
+  IPD_EXPECT_EQ(frame.width, 640u);
+  IPD_EXPECT_EQ(frame.height, 480u);
+  IPD_EXPECT_TRUE(frame.format == FrameFormat::kBgra8);
+  IPD_EXPECT_EQ(frame.pitch, 640u * 4u);
+  IPD_EXPECT_EQ(frame.pixels.size(), std::size_t{640} * 480 * 4);
+  IPD_EXPECT_TRUE(frame.valid());
+  IPD_EXPECT_TRUE(frame.capture_us > 0);
+
+  source.Stop();
+}
+
+IPD_TEST(SyntheticSourceRejectsAZeroSizedConfiguration) {
+  SyntheticFrameSource source;
+  FrameSourceConfig config = SmallConfig();
+  config.width = 0;
+  IPD_EXPECT_FALSE(source.Start(config));
+}
+
+IPD_TEST(SyntheticSourceFrameIdsIncreaseByOne) {
+  SyntheticFrameSource source;
+  source.Start(SmallConfig());
+
+  std::uint32_t previous = 0;
+  for (int i = 0; i < 10; ++i) {
+    Frame frame;
+    if (!source.AcquireFrame(frame, 200)) continue;
+    if (previous != 0) IPD_EXPECT_EQ(frame.frame_id, previous + 1);
+    previous = frame.frame_id;
+  }
+  IPD_EXPECT_TRUE(previous >= 5);
+  source.Stop();
+}
+
 IPD_TEST_MAIN("pipeline")
