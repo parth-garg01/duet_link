@@ -142,3 +142,103 @@ bool D3D11Context::CreateSharedTexture(std::uint32_t width, std::uint32_t height
   }
   return true;
 }
+
+bool D3D11Context::CreateStagingTexture(std::uint32_t width, std::uint32_t height,
+                                        DXGI_FORMAT format, ComRef<ID3D11Texture2D>& out) {
+  if (!device_) return false;
+
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = format;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.BindFlags = 0;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  desc.MiscFlags = 0;
+
+  const HRESULT hr = device_->CreateTexture2D(&desc, nullptr, out.GetAddressOf());
+  if (FAILED(hr)) {
+    IPD_ERROR(kSubsystem, "staging texture %ux%u failed: %s", width, height,
+              ipd::common::FormatSystemError(hr).c_str());
+    return false;
+  }
+  return true;
+}
+
+bool D3D11Context::ReadbackTexture(ID3D11Texture2D* texture, std::vector<std::uint8_t>& out,
+                                   std::uint32_t& width, std::uint32_t& height,
+                                   std::uint32_t& pitch) {
+  if (!device_ || texture == nullptr) return false;
+
+  D3D11_TEXTURE2D_DESC desc{};
+  texture->GetDesc(&desc);
+
+  ComRef<ID3D11Texture2D> staging;
+  if (!CreateStagingTexture(desc.Width, desc.Height, desc.Format, staging)) return false;
+
+  std::lock_guard<std::mutex> lock(context_mutex_);
+  context_->CopyResource(staging.Get(), texture);
+
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  const HRESULT hr = context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+  if (FAILED(hr)) {
+    IPD_ERROR(kSubsystem, "Map for readback failed: %s",
+              ipd::common::FormatSystemError(hr).c_str());
+    return false;
+  }
+
+  width = desc.Width;
+  height = desc.Height;
+  pitch = mapped.RowPitch;
+  out.resize(static_cast<std::size_t>(mapped.RowPitch) * desc.Height);
+  std::memcpy(out.data(), mapped.pData, out.size());
+
+  context_->Unmap(staging.Get(), 0);
+  return true;
+}
+
+std::vector<AdapterOutput> D3D11Context::EnumerateOutputs() {
+  std::vector<AdapterOutput> result;
+
+  ComRef<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                                reinterpret_cast<void**>(factory.GetAddressOf())))) {
+    return result;
+  }
+
+  for (UINT adapter_index = 0;; ++adapter_index) {
+    ComRef<IDXGIAdapter1> adapter;
+    if (factory->EnumAdapters1(adapter_index, adapter.GetAddressOf()) == DXGI_ERROR_NOT_FOUND) {
+      break;
+    }
+
+    DXGI_ADAPTER_DESC1 adapter_desc{};
+    adapter->GetDesc1(&adapter_desc);
+
+    for (UINT output_index = 0;; ++output_index) {
+      ComRef<IDXGIOutput> output;
+      if (adapter->EnumOutputs(output_index, output.GetAddressOf()) == DXGI_ERROR_NOT_FOUND) {
+        break;
+      }
+
+      DXGI_OUTPUT_DESC output_desc{};
+      if (FAILED(output->GetDesc(&output_desc))) continue;
+
+      AdapterOutput info;
+      info.adapter_index = adapter_index;
+      info.output_index = output_index;
+      info.device_name = output_desc.DeviceName;
+      info.adapter_name = adapter_desc.Description;
+      info.width = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.right -
+                                              output_desc.DesktopCoordinates.left);
+      info.height = static_cast<std::uint32_t>(output_desc.DesktopCoordinates.bottom -
+                                               output_desc.DesktopCoordinates.top);
+      info.attached_to_desktop = output_desc.AttachedToDesktop != FALSE;
+      result.push_back(std::move(info));
+    }
+  }
+  return result;
+}
