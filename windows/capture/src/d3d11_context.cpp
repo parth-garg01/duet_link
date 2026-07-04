@@ -242,3 +242,27 @@ std::vector<AdapterOutput> D3D11Context::EnumerateOutputs() {
   }
   return result;
 }
+
+bool D3D11Context::FindOutputByDeviceName(const std::wstring& device_name, AdapterOutput& out) {
+  for (const auto& info : EnumerateOutputs()) {
+    if (info.device_name == device_name) {
+      out = info;
+      return true;
+    }
+  }
+  return false;
+}
+
+const char* DxgiFormatName(DXGI_FORMAT format) {
+  switch (format) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM: return "BGRA8";
+    case DXGI_FORMAT_R8G8B8A8_UNORM: return "RGBA8";
+    case DXGI_FORMAT_NV12: return "NV12";
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return "RGB10A2";
+    default: return "other";
+  }
+}
+
+}  // namespace ipd::capture
+
+#endif  // IPD_HAVE_D3D11
