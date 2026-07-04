@@ -453,3 +453,238 @@ void MfH264Encoder::LogAvailableInputTypes() {
               static_cast<unsigned long>(subtype.Data1));
   }
 }
+
+bool MfH264Encoder::ConfigureCodecApi(const EncoderConfig& config) {
+  if (FAILED(transform_->QueryInterface(__uuidof(ICodecAPI),
+                                        reinterpret_cast<void**>(codec_api_.GetAddressOf())))) {
+    IPD_WARN(kSubsystem, "this encoder exposes no ICodecAPI, so latency tuning is unavailable");
+    return false;
+  }
+
+  ICodecAPI* api = codec_api_.Get();
+
+  // The single most important setting in this file. Without it the encoder is
+  // free to hold several frames before emitting the first, which shows up as a
+  // fixed tens of milliseconds added to every measurement.
+  TrySetCodecProperty(api, CODECAPI_AVLowLatencyMode, MakeBool(true), "low latency mode");
+
+  // Constant bitrate keeps frame sizes even. Variable rate control produces
+  // large keyframes and small inter frames, and the resulting bursts are what
+  // fill the Wi-Fi queue and add jitter.
+  TrySetCodecProperty(api, CODECAPI_AVEncCommonRateControlMode,
+                      MakeU32(eAVEncCommonRateControlMode_CBR), "CBR rate control");
+  TrySetCodecProperty(api, CODECAPI_AVEncCommonMeanBitRate, MakeU32(config.bitrate_kbps * 1000),
+                      "mean bitrate");
+  TrySetCodecProperty(api, CODECAPI_AVEncCommonMaxBitRate, MakeU32(config.max_bitrate_kbps * 1000),
+                      "peak bitrate");
+
+  // Zero B-frames means no reordering, so a frame never waits for a later one.
+  TrySetCodecProperty(api, CODECAPI_AVEncMPVDefaultBPictureCount, MakeU32(0), "no B-frames");
+
+  // Bias towards speed. Quality is bounded by the bitrate anyway, and the extra
+  // search time buys very little at 60 frames per second.
+  TrySetCodecProperty(api, CODECAPI_AVEncCommonQualityVsSpeed, MakeU32(30), "speed bias");
+
+  TrySetCodecProperty(api, CODECAPI_AVEncMPVGOPSize, MakeU32(config.keyframe_interval_frames),
+                      "keyframe interval");
+
+  // Slice based output lets some encoders emit part of a frame before the whole
+  // frame is done, shaving a further millisecond or two where supported.
+  TrySetCodecProperty(api, CODECAPI_AVEncVideoOutputScanType,
+                      MakeU32(eAVEncVideoOutputScan_Progressive), "progressive output");
+
+  return true;
+}
+
+bool MfH264Encoder::CreateVideoProcessor(const EncoderConfig& config) {
+  // The Video Processor MFT converts BGRA to NV12 on the GPU. Doing this on the
+  // CPU for a 1440p frame costs several milliseconds and a lot of memory
+  // bandwidth, every frame.
+  HRESULT hr = CoCreateInstance(CLSID_VideoProcessorMFT, nullptr, CLSCTX_INPROC_SERVER,
+                                __uuidof(IMFTransform),
+                                reinterpret_cast<void**>(video_processor_.GetAddressOf()));
+  if (FAILED(hr)) return false;
+
+  if (device_manager_) {
+    video_processor_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                     reinterpret_cast<ULONG_PTR>(device_manager_.Get()));
+  }
+
+  capture::ComRef<IMFMediaType> in_type;
+  if (FAILED(MFCreateMediaType(in_type.GetAddressOf()))) return false;
+  in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+  in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_ARGB32);
+  MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, config.width, config.height);
+  MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, config.frame_rate, 1);
+  in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+  if (FAILED(video_processor_->SetInputType(0, in_type.Get(), 0))) return false;
+
+  capture::ComRef<IMFMediaType> out_type;
+  if (FAILED(MFCreateMediaType(out_type.GetAddressOf()))) return false;
+  out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+  out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+  MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, config.width, config.height);
+  MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, config.frame_rate, 1);
+  out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+  if (FAILED(video_processor_->SetOutputType(0, out_type.Get(), 0))) return false;
+
+  MFT_OUTPUT_STREAM_INFO vp_info{};
+  if (SUCCEEDED(video_processor_->GetOutputStreamInfo(0, &vp_info))) {
+    video_processor_provides_samples_ =
+        (vp_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
+                            MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+  }
+
+  video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+  video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+  IPD_DEBUG(kSubsystem, "GPU colour conversion ready, BGRA to NV12, processor allocates=%d",
+            video_processor_provides_samples_ ? 1 : 0);
+  return true;
+}
+
+bool MfH264Encoder::ConvertToNv12(const capture::Frame& frame,
+                                  capture::ComRef<ID3D11Texture2D>& out) {
+  if (!video_processor_ || !frame.is_gpu_resident()) return false;
+
+  capture::ComRef<IMFMediaBuffer> input_buffer;
+  HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), frame.texture.Get(), 0, FALSE,
+                                         input_buffer.GetAddressOf());
+  if (FAILED(hr)) {
+    IPD_WARN(kSubsystem, "colour conversion: wrapping the input surface failed: %s",
+             ipd::common::FormatSystemError(hr).c_str());
+    return false;
+  }
+
+  capture::ComRef<IMFSample> input_sample;
+  if (FAILED(MFCreateSample(input_sample.GetAddressOf()))) return false;
+  input_sample->AddBuffer(input_buffer.Get());
+
+  hr = video_processor_->ProcessInput(0, input_sample.Get(), 0);
+  if (FAILED(hr)) {
+    IPD_WARN(kSubsystem, "colour conversion: ProcessInput failed: %s",
+             ipd::common::FormatSystemError(hr).c_str());
+    return false;
+  }
+
+  MFT_OUTPUT_DATA_BUFFER data{};
+  data.dwStreamID = 0;
+
+  capture::ComRef<IMFSample> supplied_sample;
+  if (!video_processor_provides_samples_) {
+    // The processor expects the caller to provide the destination surface.
+    if (!nv12_texture_) {
+      D3D11_TEXTURE2D_DESC desc{};
+      desc.Width = frame.width;
+      desc.Height = frame.height;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_NV12;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      if (FAILED(device_->CreateTexture2D(&desc, nullptr, nv12_texture_.GetAddressOf()))) {
+        return false;
+      }
+    }
+
+    capture::ComRef<IMFMediaBuffer> output_buffer;
+    if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_texture_.Get(), 0, FALSE,
+                                         output_buffer.GetAddressOf()))) {
+      return false;
+    }
+    if (FAILED(MFCreateSample(supplied_sample.GetAddressOf()))) return false;
+    supplied_sample->AddBuffer(output_buffer.Get());
+    data.pSample = supplied_sample.Get();
+  }
+  // When the processor allocates its own surfaces, pSample must be left null.
+  // Passing one anyway is what E_INVALIDARG from ProcessOutput means here.
+
+  DWORD status = 0;
+  hr = video_processor_->ProcessOutput(0, 1, &data, &status);
+  if (data.pEvents != nullptr) data.pEvents->Release();
+  if (FAILED(hr)) {
+    IPD_WARN(kSubsystem, "colour conversion: ProcessOutput failed: %s",
+             ipd::common::FormatSystemError(hr).c_str());
+    if (video_processor_provides_samples_ && data.pSample != nullptr) data.pSample->Release();
+    return false;
+  }
+
+  if (!video_processor_provides_samples_) {
+    out = nv12_texture_;
+    return true;
+  }
+
+  // The processor allocated the surface, so the texture has to be recovered
+  // from the sample it handed back, and the sample released afterwards.
+  capture::ComRef<IMFSample> produced;
+  produced.Attach(data.pSample);
+  if (!produced) return false;
+
+  capture::ComRef<IMFMediaBuffer> produced_buffer;
+  if (FAILED(produced->GetBufferByIndex(0, produced_buffer.GetAddressOf()))) return false;
+
+  capture::ComRef<IMFDXGIBuffer> dxgi_buffer;
+  if (FAILED(produced_buffer->QueryInterface(__uuidof(IMFDXGIBuffer),
+                                             reinterpret_cast<void**>(dxgi_buffer.GetAddressOf())))) {
+    return false;
+  }
+
+  capture::ComRef<ID3D11Texture2D> texture;
+  if (FAILED(dxgi_buffer->GetResource(__uuidof(ID3D11Texture2D),
+                                      reinterpret_cast<void**>(texture.GetAddressOf())))) {
+    return false;
+  }
+
+  // Held so the surface outlives the sample, which goes away at the end of
+  // this scope while the encoder still has to read from it.
+  nv12_texture_ = texture;
+  out = nv12_texture_;
+  return true;
+}
+
+bool MfH264Encoder::UploadCpuFrame(const capture::Frame& frame,
+                                   capture::ComRef<ID3D11Texture2D>& out) {
+  if (!device_ || frame.pixels.empty() || frame.pitch == 0) return false;
+
+  // Rotate through the ring so the surface handed to the encoder for this
+  // frame is not the one refilled for the next. The encoder keeps a reference
+  // until it has consumed the frame, and overwriting underneath it produces
+  // torn output that looks like a decoder bug.
+  const std::size_t slot = upload_ring_index_;
+  upload_ring_index_ = (upload_ring_index_ + 1) % kUploadRingSize;
+
+  if (!upload_ring_[slot]) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = frame.width;
+    desc.Height = frame.height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    // Default usage rather than dynamic. A dynamic texture can only be filled
+    // through Map, and neither the video processor nor the encoder will accept
+    // one as input, so the upload would succeed and the encode would not.
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+
+    const HRESULT hr = device_->CreateTexture2D(&desc, nullptr, upload_ring_[slot].GetAddressOf());
+    if (FAILED(hr)) {
+      IPD_ERROR(kSubsystem, "could not create the upload texture: %s",
+                ipd::common::FormatSystemError(hr).c_str());
+      return false;
+    }
+  }
+
+  capture::ComRef<ID3D11DeviceContext> context;
+  device_->GetImmediateContext(context.GetAddressOf());
+  if (!context) return false;
+
+  // UpdateSubresource copies the whole image in one call and handles the row
+  // pitch difference itself, which is both simpler and faster than mapping.
+  context->UpdateSubresource(upload_ring_[slot].Get(), 0, nullptr, frame.pixels.data(),
+                             frame.pitch, 0);
+
+  out = upload_ring_[slot];
+  return true;
+}
