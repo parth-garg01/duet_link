@@ -805,3 +805,305 @@ bool MfH264Encoder::AcquireInputCredit(std::uint32_t timeout_ms) {
   }
   return false;
 }
+
+void MfH264Encoder::CollectOneOutput() {
+  MFT_OUTPUT_DATA_BUFFER data{};
+  data.dwStreamID = output_stream_id_;
+
+  capture::ComRef<IMFSample> allocated_sample;
+  if (!output_provides_samples_) {
+    MFT_OUTPUT_STREAM_INFO info{};
+    transform_->GetOutputStreamInfo(output_stream_id_, &info);
+    capture::ComRef<IMFMediaBuffer> buffer;
+    if (FAILED(MFCreateMemoryBuffer(info.cbSize > 0 ? info.cbSize : (1u << 21),
+                                    buffer.GetAddressOf()))) {
+      return;
+    }
+    if (FAILED(MFCreateSample(allocated_sample.GetAddressOf()))) return;
+    allocated_sample->AddBuffer(buffer.Get());
+    data.pSample = allocated_sample.Get();
+  }
+
+  DWORD status = 0;
+  const HRESULT hr = transform_->ProcessOutput(0, 1, &data, &status);
+  if (data.pEvents != nullptr) data.pEvents->Release();
+
+  if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
+  if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+    IPD_DEBUG(kSubsystem, "the encoder changed its output format mid stream");
+    return;
+  }
+  if (FAILED(hr)) {
+    IPD_WARN(kSubsystem, "ProcessOutput failed: %s", ipd::common::FormatSystemError(hr).c_str());
+    errors_.fetch_add(1);
+    return;
+  }
+
+  capture::ComRef<IMFSample> sample;
+  // An asynchronous transform allocates its own sample and hands over the
+  // reference, so it has to be released here rather than leaked.
+  sample.Attach(data.pSample);
+  if (sample) EmitPacket(sample.Get());
+}
+
+void MfH264Encoder::EmitPacket(IMFSample* sample) {
+  capture::ComRef<IMFMediaBuffer> buffer;
+  if (FAILED(sample->ConvertToContiguousBuffer(buffer.GetAddressOf()))) return;
+
+  BYTE* bytes = nullptr;
+  DWORD current_length = 0;
+  DWORD max_length = 0;
+  if (FAILED(buffer->Lock(&bytes, &max_length, &current_length))) return;
+
+  EncodedPacket packet;
+  packet.encoded_us = ipd::common::NowMicros();
+
+  // Match this output back to the frame that produced it by sample timestamp.
+  // The encoder may be holding several frames, so the most recently submitted
+  // one is very often not the one coming out.
+  LONGLONG sample_time = 0;
+  if (SUCCEEDED(sample->GetSampleTime(&sample_time))) {
+    std::lock_guard<std::mutex> lock(submitted_mutex_);
+    const auto it = submitted_frames_.find(static_cast<std::int64_t>(sample_time));
+    if (it != submitted_frames_.end()) {
+      packet.frame_id = it->second.frame_id;
+      packet.capture_us = it->second.capture_us;
+      // Everything older is never coming back, so it goes with this one.
+      submitted_frames_.erase(submitted_frames_.begin(), std::next(it));
+    }
+  }
+
+  UINT32 clean_point = 0;
+  sample->GetUINT32(MFSampleExtension_CleanPoint, &clean_point);
+  packet.keyframe = clean_point != 0;
+
+  packet.data.assign(bytes, bytes + current_length);
+
+  if (packet.keyframe) {
+    const std::size_t prefix = ParameterSetPrefixLength(bytes, current_length);
+    if (prefix > 0) {
+      packet.contains_parameter_sets = true;
+      std::lock_guard<std::mutex> lock(parameter_sets_mutex_);
+      parameter_sets_.assign(bytes, bytes + prefix);
+    }
+    keyframes_emitted_.fetch_add(1);
+  }
+
+  buffer->Unlock();
+
+  frames_encoded_.fetch_add(1);
+  bytes_emitted_.fetch_add(packet.data.size());
+  output_throughput_.Add(packet.encoded_us, packet.data.size());
+
+  if (on_packet_) on_packet_(std::move(packet));
+}
+
+bool MfH264Encoder::Encode(const capture::Frame& frame) {
+  if (!open_.load() || !frame.valid()) return false;
+
+  frames_submitted_.fetch_add(1);
+  const std::uint64_t start_us = ipd::common::NowMicros();
+
+  if (config_.keyframe_interval_frames > 0 &&
+      ++frames_since_keyframe_ >= config_.keyframe_interval_frames) {
+    keyframe_requested_.store(true);
+  }
+
+  ID3D11Texture2D* source = nullptr;
+  capture::ComRef<ID3D11Texture2D> converted;
+
+  if (frame.is_gpu_resident()) {
+    if (needs_colour_conversion_ && video_processor_) {
+      if (!ConvertToNv12(frame, converted)) {
+        errors_.fetch_add(1);
+        frames_dropped_.fetch_add(1);
+        return false;
+      }
+      source = converted.Get();
+    } else {
+      // Some encoders accept BGRA directly. Where they do, this is the shortest
+      // possible path from capture to encode.
+      source = frame.texture.Get();
+    }
+  } else {
+    // A system memory frame, which only the synthetic source and the
+    // diagnostics tools produce. Uploading costs a full frame copy across the
+    // bus, which is why the real capture path never comes through here.
+    capture::ComRef<ID3D11Texture2D> uploaded;
+    if (!UploadCpuFrame(frame, uploaded)) {
+      frames_dropped_.fetch_add(1);
+      return false;
+    }
+    capture::Frame gpu_frame;
+    gpu_frame.frame_id = frame.frame_id;
+    gpu_frame.width = frame.width;
+    gpu_frame.height = frame.height;
+    gpu_frame.capture_us = frame.capture_us;
+    gpu_frame.texture = uploaded;
+
+    if (needs_colour_conversion_ && video_processor_) {
+      if (!ConvertToNv12(gpu_frame, converted)) {
+        errors_.fetch_add(1);
+        frames_dropped_.fetch_add(1);
+        return false;
+      }
+      source = converted.Get();
+    } else {
+      source = uploaded.Get();
+    }
+  }
+
+  // Record what this frame is before submitting, so the output can be matched
+  // back to it however many frames later it emerges.
+  {
+    std::lock_guard<std::mutex> lock(submitted_mutex_);
+    submitted_frames_[static_cast<std::int64_t>(next_timestamp_100ns_)] =
+        SubmittedFrame{frame.frame_id, frame.capture_us};
+    // An encoder that swallowed a frame must not make this grow forever. More
+    // than a handful of frames in flight is already a bug worth noticing.
+    while (submitted_frames_.size() > 16) {
+      submitted_frames_.erase(submitted_frames_.begin());
+    }
+  }
+
+  if (is_async_) {
+    // Spend a request banked by the event thread. Waiting here for longer than
+    // a frame interval would push latency out rather than keep it down, so a
+    // frame the encoder is not ready for is dropped instead of queued.
+    const std::uint32_t wait_ms =
+        config_.frame_rate > 0 ? (1000u / config_.frame_rate) + 1u : 17u;
+
+    if (!AcquireInputCredit(wait_ms)) {
+      std::lock_guard<std::mutex> lock(submitted_mutex_);
+      submitted_frames_.erase(static_cast<std::int64_t>(next_timestamp_100ns_));
+      frames_dropped_.fetch_add(1);
+      return false;
+    }
+
+    if (!SubmitTexture(source, next_timestamp_100ns_)) {
+      // The credit is not returned. The encoder asked once and this frame
+      // failed to take it up; the next request will arrive on its own.
+      std::lock_guard<std::mutex> lock(submitted_mutex_);
+      submitted_frames_.erase(static_cast<std::int64_t>(next_timestamp_100ns_));
+      frames_dropped_.fetch_add(1);
+      return false;
+    }
+    next_timestamp_100ns_ += frame_duration_100ns_;
+    // Output is collected by the event thread, so nothing is done here.
+  } else {
+    if (!SubmitTexture(source, next_timestamp_100ns_)) {
+      DrainOutputSync();
+      if (!SubmitTexture(source, next_timestamp_100ns_)) {
+        std::lock_guard<std::mutex> lock(submitted_mutex_);
+        submitted_frames_.erase(static_cast<std::int64_t>(next_timestamp_100ns_));
+        frames_dropped_.fetch_add(1);
+        return false;
+      }
+    }
+    next_timestamp_100ns_ += frame_duration_100ns_;
+    DrainOutputSync();
+  }
+
+  encode_latency_.Add(ipd::common::NowMicros() - start_us);
+  return true;
+}
+
+void MfH264Encoder::DrainOutputSync() {
+  // A synchronous transform tells you it is done by returning NEED_MORE_INPUT,
+  // so the loop simply runs until the counter stops moving.
+  for (int guard = 0; guard < 64; ++guard) {
+    const std::uint64_t before = frames_encoded_.load();
+    CollectOneOutput();
+    if (frames_encoded_.load() == before) return;
+  }
+}
+
+void MfH264Encoder::RequestKeyframe() { keyframe_requested_.store(true); }
+
+bool MfH264Encoder::SetBitrate(std::uint32_t bitrate_kbps) {
+  if (!codec_api_ || bitrate_kbps == 0) return false;
+  config_.bitrate_kbps = bitrate_kbps;
+  VARIANT v = MakeU32(bitrate_kbps * 1000);
+  const GUID mean_bitrate = CODECAPI_AVEncCommonMeanBitRate;
+  const HRESULT hr = codec_api_->SetValue(&mean_bitrate, &v);
+  if (FAILED(hr)) {
+    IPD_DEBUG(kSubsystem, "the encoder refused a bitrate change to %u kbps", bitrate_kbps);
+    return false;
+  }
+  IPD_DEBUG(kSubsystem, "bitrate now %u kbps", bitrate_kbps);
+  return true;
+}
+
+std::vector<std::uint8_t> MfH264Encoder::parameter_sets() const {
+  std::lock_guard<std::mutex> lock(parameter_sets_mutex_);
+  return parameter_sets_;
+}
+
+void MfH264Encoder::Close() {
+  // The event thread has to be stopped first. It is the only other thread
+  // touching the transform, and tearing the transform down underneath it would
+  // be a use after free rather than a shutdown.
+  if (event_thread_running_.exchange(false)) {
+    input_credit_cv_.notify_all();
+    if (event_thread_.joinable()) event_thread_.join();
+  }
+
+  if (open_.exchange(false)) {
+    if (transform_) {
+      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+      if (is_async_) {
+        // Ask for the frames still inside the encoder and give them a moment to
+        // come out, so a session's last frames are sent rather than discarded.
+        // The event thread has already stopped, so this pump runs here.
+        transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        PumpEvents(100);
+      }
+      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+    }
+    IPD_INFO(kSubsystem, "encoder closed frames=%llu keyframes=%llu bytes=%llu",
+             static_cast<unsigned long long>(frames_encoded_.load()),
+             static_cast<unsigned long long>(keyframes_emitted_.load()),
+             static_cast<unsigned long long>(bytes_emitted_.load()));
+  }
+  if (video_processor_) {
+    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+  }
+  {
+    std::lock_guard<std::mutex> lock(submitted_mutex_);
+    submitted_frames_.clear();
+  }
+  pending_input_requests_.store(0);
+  is_async_ = false;
+  upload_ring_index_ = 0;
+  event_generator_.Reset();
+  nv12_texture_.Reset();
+  for (auto& texture : upload_ring_) texture.Reset();
+  video_processor_.Reset();
+  codec_api_.Reset();
+  transform_.Reset();
+  device_manager_.Reset();
+  device_.Reset();
+  owned_context_.reset();
+  on_packet_ = nullptr;
+}
+
+EncoderStats MfH264Encoder::stats() const {
+  EncoderStats s;
+  s.frames_submitted = frames_submitted_.load();
+  s.frames_encoded = frames_encoded_.load();
+  s.frames_dropped = frames_dropped_.load();
+  s.keyframes_emitted = keyframes_emitted_.load();
+  s.bytes_emitted = bytes_emitted_.load();
+  s.errors = errors_.load();
+  const auto summary = encode_latency_.Snapshot();
+  s.average_encode_us = summary.mean_us;
+  s.p95_encode_us = static_cast<double>(summary.p95_us);
+  s.average_bitrate_kbps = output_throughput_.megabits_per_second() * 1000.0;
+  s.hardware_accelerated = hardware_.load();
+  s.implementation_name = implementation_name_;
+  return s;
+}
+
+}  // namespace ipd::encoder
+
+#endif  // IPD_HAVE_MEDIA_FOUNDATION && IPD_HAVE_D3D11
