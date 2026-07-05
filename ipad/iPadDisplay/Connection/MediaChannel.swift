@@ -207,3 +207,24 @@ final class MediaChannel {
                                  completion: .idempotent)
     }
 }
+
+private extension MediaChannelStats {
+    mutating func fragmentsRejectedSnapshot(_ stats: ReassemblerStats) {
+        datagramsRejected = stats.fragmentsRejected
+    }
+}
+
+/// Monotonic microseconds. Uses the same clock family as the host, so the two
+/// sides can be compared for jitter even though their origins differ.
+enum MonotonicClock {
+    private static let timebase: (numerator: UInt64, denominator: UInt64) = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return (UInt64(info.numer), UInt64(info.denom))
+    }()
+
+    static func nowMicros() -> UInt64 {
+        let ticks = mach_absolute_time()
+        return ticks * timebase.numerator / timebase.denominator / 1000
+    }
+}
