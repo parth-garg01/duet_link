@@ -534,3 +534,19 @@ extension SessionModel: ControlChannelDelegate {
         }
     }
 }
+
+// MARK: - Media channel
+
+extension SessionModel: MediaChannelDelegate {
+    func mediaChannel(_ channel: MediaChannel, didReceive frame: CompletedFrame) {
+        decoder.decode(frame: frame)
+    }
+
+    func mediaChannelNeedsKeyframe(_ channel: MediaChannel, lastGoodFrameID: UInt32) {
+        requestKeyframe(reason: .loss, lastGoodFrameID: lastGoodFrameID)
+    }
+
+    func mediaChannel(_ channel: MediaChannel, didFailWith message: String) {
+        errorMessage = message
+    }
+}
