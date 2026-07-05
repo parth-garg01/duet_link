@@ -373,3 +373,164 @@ struct ClientTelemetry {
     var framesIncomplete: UInt32 = 0
     var jitterMs: Double = 0
 }
+
+// MARK: - Control channel
+
+extension SessionModel: ControlChannelDelegate {
+    func controlChannelDidConnect(_ channel: ControlChannel) {
+        reconnectAttempt = 0
+        state = .authenticating
+        statusMessage = ""
+        sendHello()
+    }
+
+    func controlChannel(_ channel: ControlChannel, didFailWith error: ControlChannelError) {
+        stopTimers()
+        mediaChannel.stop()
+        decoder.reset()
+
+        switch error {
+        case .peerClosed, .timeout, .connectionFailed:
+            // Recoverable. A Wi-Fi handover looks exactly like this.
+            state = .disconnecting
+            scheduleReconnect()
+        case .malformedMessage, .notConnected:
+            errorMessage = error.errorDescription
+            state = .disconnected
+        }
+    }
+
+    func controlChannel(_ channel: ControlChannel, didReceive message: ControlMessage) {
+        var reader = message.reader()
+
+        switch message.header.type {
+        case .helloAck:
+            guard let ack = HelloAckMessage.decode(&reader) else {
+                errorMessage = "The Windows computer sent an unreadable reply."
+                disconnect(reason: .malformedMessage)
+                return
+            }
+            sessionID = ack.sessionID
+            hostName = ack.hostName.isEmpty ? hostName : ack.hostName
+
+            // Whether pairing is needed is decided by whether this device holds
+            // a secret for the host, not only by what the host says, so a lost
+            // Keychain entry does not leave the two sides disagreeing.
+            let hostID = currentHost?.id ?? ack.hostName
+            if ack.pairingRequired || !PairingStore.isPaired(withHost: hostID) {
+                state = .pairing
+                awaitingPairingCode = true
+                statusMessage = "Enter the code shown on \(hostName)."
+            }
+
+        case .pairResult:
+            guard let result = PairResultMessage.decode(&reader) else {
+                disconnect(reason: .malformedMessage)
+                return
+            }
+            guard result.accepted else {
+                errorMessage = result.message.isEmpty
+                    ? result.reason.userFacingDescription : result.message
+                disconnect(reason: nil)
+                return
+            }
+            if let hostID = currentHost?.id {
+                PairingStore.store(secret: result.deviceSecret, forHost: hostID)
+            }
+            statusMessage = "Paired."
+
+        case .authChallenge:
+            guard let challenge = AuthChallengeMessage.decode(&reader),
+                  let hostID = currentHost?.id,
+                  let secret = PairingStore.secret(forHost: hostID)
+            else {
+                // No stored secret means the host remembers this device but
+                // this device does not remember the host. Pairing again is the
+                // only way out, and saying so beats a bare failure.
+                errorMessage = """
+                    This iPad no longer has the pairing for \(hostName). \
+                    Remove the device on the Windows side and pair again.
+                    """
+                disconnect(reason: .authenticationFailed)
+                return
+            }
+            pendingNonce = challenge.nonce
+            let mac = PairingStore.authenticationResponse(
+                nonce: challenge.nonce, deviceID: PairingStore.deviceID, secret: secret)
+            let response = AuthResponseMessage(deviceID: PairingStore.deviceID, mac: mac)
+            channel.send(type: .authResponse, payload: response.encoded())
+
+        case .authResult:
+            guard let result = AuthResultMessage.decode(&reader) else {
+                disconnect(reason: .malformedMessage)
+                return
+            }
+            guard result.authenticated else {
+                errorMessage = result.reason.userFacingDescription
+                disconnect(reason: nil)
+                return
+            }
+            mediaToken = result.mediaToken
+            state = .connected
+            sendCapabilities()
+            sendDisplayConfig()
+
+        case .displayConfigAck:
+            guard let ack = DisplayConfigAckMessage.decode(&reader) else {
+                disconnect(reason: .malformedMessage)
+                return
+            }
+            guard ack.accepted else {
+                errorMessage = ack.message.isEmpty
+                    ? "Windows could not create the second display." : ack.message
+                disconnect(reason: nil)
+                return
+            }
+            grantedMode = ack.grantedMode
+            startMediaAndStream(mediaPort: ProtocolVersion.defaultMediaPort)
+
+        case .streamParameters:
+            guard let parameters = StreamParametersMessage.decode(&reader) else { return }
+            grantedMode = parameters.mode
+            state = .streaming
+            statusMessage = ""
+            startTimers()
+            // The decoder has no parameter sets until the first keyframe, so
+            // one is asked for rather than waiting for the scheduled interval.
+            requestKeyframe(reason: .startup, lastGoodFrameID: 0)
+
+        case .ping:
+            guard let ping = PingMessage.decode(&reader) else { return }
+            let pong = PongMessage(originalSentUs: ping.sentUs,
+                                   repliedUs: MonotonicClock.nowMicros(),
+                                   sequence: ping.sequence)
+            channel.send(type: .pong, payload: pong.encoded())
+
+        case .pong:
+            let originalSentUs = reader.readU64()
+            _ = reader.readU64()
+            _ = reader.readU32()
+            guard reader.ok else { return }
+            let now = MonotonicClock.nowMicros()
+            if now > originalSentUs {
+                telemetry.rttMs = Float(now - originalSentUs) / 1000.0
+            }
+
+        case .disconnect:
+            guard let message = DisconnectMessage.decode(&reader) else {
+                disconnect(reason: nil)
+                return
+            }
+            errorMessage = message.detail.isEmpty
+                ? message.reason.userFacingDescription : message.detail
+            disconnect(reason: nil)
+
+        case .stopStream:
+            state = .connected
+            statusMessage = "The Windows computer paused the stream."
+
+        default:
+            break
+        }
+    }
+}
