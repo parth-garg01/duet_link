@@ -310,3 +310,75 @@ struct ControlHeader {
                              payloadLength: payloadLength, sequence: sequence)
     }
 }
+
+func buildControlFrame(type: ControlType, sequence: UInt32, payload: [UInt8]) -> Data {
+    let header = ControlHeader(type: type, payloadLength: UInt32(payload.count),
+                               sequence: sequence)
+    var frame = header.encoded()
+    frame.append(contentsOf: payload)
+    return Data(frame)
+}
+
+// MARK: - Payloads
+
+struct HelloMessage {
+    var protocolVersion: UInt16 = ProtocolVersion.current
+    var deviceID: String
+    var deviceName: String
+    var osVersion: String
+    var appVersion: String
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeU16(protocolVersion)
+        writer.writeString(deviceID)
+        writer.writeString(deviceName)
+        writer.writeString(osVersion)
+        writer.writeString(appVersion)
+        return writer.bytes
+    }
+}
+
+struct HelloAckMessage {
+    var protocolVersion: UInt16
+    var sessionID: String
+    var hostName: String
+    var hostVersion: String
+    var pairingRequired: Bool
+
+    static func decode(_ reader: inout ByteReader) -> HelloAckMessage? {
+        let version = reader.readU16()
+        let sessionID = reader.readString()
+        let hostName = reader.readString()
+        let hostVersion = reader.readString()
+        let pairingRequired = reader.readU8() != 0
+        guard reader.ok, !sessionID.isEmpty else { return nil }
+        return HelloAckMessage(protocolVersion: version, sessionID: sessionID,
+                               hostName: hostName, hostVersion: hostVersion,
+                               pairingRequired: pairingRequired)
+    }
+}
+
+struct CapabilitiesMessage {
+    var supportedModes: [DisplayMode]
+    var supportedCodecs: [CodecID]
+    var scaleFactor: Float
+    var maxBitrateKbps: UInt32
+    var supportsHardwareDecode: Bool
+    var supportsTouch: Bool
+    var supportsPencil: Bool
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeU32(UInt32(supportedModes.count))
+        for mode in supportedModes { writer.writeMode(mode) }
+        writer.writeU32(UInt32(supportedCodecs.count))
+        for codec in supportedCodecs { writer.writeU16(codec.rawValue) }
+        writer.writeF32(scaleFactor)
+        writer.writeU32(maxBitrateKbps)
+        writer.writeU8(supportsHardwareDecode ? 1 : 0)
+        writer.writeU8(supportsTouch ? 1 : 0)
+        writer.writeU8(supportsPencil ? 1 : 0)
+        return writer.bytes
+    }
+}
