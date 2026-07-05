@@ -382,3 +382,56 @@ struct CapabilitiesMessage {
         return writer.bytes
     }
 }
+
+struct PairRequestMessage {
+    var deviceID: String
+    var pairingCode: String
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeString(deviceID)
+        writer.writeString(pairingCode)
+        return writer.bytes
+    }
+}
+
+struct PairResultMessage {
+    var accepted: Bool
+    var reason: DisconnectReason
+    var deviceSecret: [UInt8]
+    var message: String
+
+    static func decode(_ reader: inout ByteReader) -> PairResultMessage? {
+        let accepted = reader.readU8() != 0
+        let rawReason = reader.readU16()
+        let secret = reader.readBlob(maxLength: 64)
+        let message = reader.readString()
+        guard reader.ok, let reason = DisconnectReason(rawValue: rawReason) else { return nil }
+        return PairResultMessage(accepted: accepted, reason: reason,
+                                 deviceSecret: secret, message: message)
+    }
+}
+
+struct AuthChallengeMessage {
+    var nonce: [UInt8]
+
+    static func decode(_ reader: inout ByteReader) -> AuthChallengeMessage? {
+        let nonce = reader.readBlob(maxLength: 64)
+        // A short nonce would make the challenge replayable, so it is refused
+        // rather than accepted and worked around.
+        guard reader.ok, nonce.count >= 16 else { return nil }
+        return AuthChallengeMessage(nonce: nonce)
+    }
+}
+
+struct AuthResponseMessage {
+    var deviceID: String
+    var mac: [UInt8]
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeString(deviceID)
+        writer.writeBlob(mac)
+        return writer.bytes
+    }
+}
