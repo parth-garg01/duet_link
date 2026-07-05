@@ -48,3 +48,52 @@ file is mostly generated state and produces unreadable diffs.
      `MetalKit`, `CryptoKit`
 7. Build and run on a real device. The simulator has no hardware video decoder,
    so it is not a useful test of this app.
+
+## Architecture
+
+```
+Discovery          NWBrowser finds _ipaddisplay._tcp on the local network
+   |
+ControlChannel     TCP, framed messages, handshake and pairing
+   |
+MediaChannel       UDP, validates and reassembles fragments
+   |
+VideoToolboxDecoder  Annex B to AVCC, hardware H.264 decode to NV12
+   |
+MetalVideoRenderer   IOSurface wrapped as Metal textures, NV12 to RGB in shader
+   |
+MetalVideoView       MTKView presenting on the display's own cadence
+```
+
+`SessionModel` owns all of it and is the only thing the views talk to.
+
+## Decisions worth knowing about
+
+**Nothing is copied between the decoder and the screen.** VideoToolbox writes
+into an IOSurface, and `CVMetalTextureCache` wraps that same memory as Metal
+textures. The colour conversion happens in the fragment shader. Copying a 1440p
+frame per refresh would cost several milliseconds and a lot of bandwidth for no
+benefit.
+
+**The renderer holds one frame, never a queue.** If rendering falls behind, the
+right answer is to skip to the newest frame. A queue would guarantee that every
+frame shown is already stale.
+
+**Loss is answered with a keyframe request, not a retransmission.** By the time
+a lost fragment could be recovered the frame is gone, and the next keyframe
+repairs the picture faster than a repair would.
+
+**Backgrounding pauses the stream but keeps the connection.** Dropping the
+control connection would remove the virtual display and Windows would shuffle
+every window back to the laptop, then out again on return.
+
+**Secrets go in the Keychain**, marked `ThisDeviceOnly`, so a pairing does not
+travel to another device through a backup.
+
+## What is not implemented
+
+- Touch, mouse and keyboard input. The protocol reserves `MediaType.inputEvent`
+  and the plan puts input after the display pipeline is stable.
+- Apple Pencil, which the plan puts later still.
+- HEVC. The protocol carries the codec id and the client advertises only H.264.
+- Multiple simultaneous hosts.
