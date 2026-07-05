@@ -85,3 +85,18 @@ struct MediaHeader {
                            flags: MediaFlags(rawValue: data[30]))
     }
 }
+
+struct CompletedFrame {
+    var frameID: UInt32
+    var captureUs: UInt64
+    var keyframe: Bool
+    var data: [UInt8]
+}
+
+struct ReassemblerStats {
+    var framesCompleted: UInt64 = 0
+    var framesAbandoned: UInt64 = 0
+    var fragmentsReceived: UInt64 = 0
+    var fragmentsDuplicate: UInt64 = 0
+    var fragmentsRejected: UInt64 = 0
+}
