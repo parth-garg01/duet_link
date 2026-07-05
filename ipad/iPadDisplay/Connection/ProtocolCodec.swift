@@ -110,3 +110,203 @@ enum Orientation: UInt8 {
     case landscape = 0
     case portrait = 1
 }
+
+struct DisplayMode: Equatable {
+    var width: UInt32
+    var height: UInt32
+    var refreshHz: UInt32
+}
+
+// MARK: - Reader
+
+/// Bounds checked little endian reader.
+///
+/// Mirrors the C++ ByteReader: it latches a failure flag rather than throwing,
+/// so a whole message can be parsed and checked once at the end.
+struct ByteReader {
+    private let data: [UInt8]
+    private var position = 0
+    private(set) var ok = true
+
+    init(_ data: [UInt8]) { self.data = data }
+
+    init(_ data: Data) { self.data = [UInt8](data) }
+
+    var remaining: Int { ok ? data.count - position : 0 }
+
+    mutating func fail() { ok = false }
+
+    private mutating func require(_ count: Int) -> Bool {
+        guard ok, count <= data.count - position else {
+            ok = false
+            return false
+        }
+        return true
+    }
+
+    mutating func readU8() -> UInt8 {
+        guard require(1) else { return 0 }
+        defer { position += 1 }
+        return data[position]
+    }
+
+    mutating func readU16() -> UInt16 {
+        guard require(2) else { return 0 }
+        defer { position += 2 }
+        return UInt16(data[position]) | (UInt16(data[position + 1]) << 8)
+    }
+
+    mutating func readU32() -> UInt32 {
+        guard require(4) else { return 0 }
+        defer { position += 4 }
+        var value: UInt32 = 0
+        for i in 0..<4 { value |= UInt32(data[position + i]) << (i * 8) }
+        return value
+    }
+
+    mutating func readU64() -> UInt64 {
+        guard require(8) else { return 0 }
+        defer { position += 8 }
+        var value: UInt64 = 0
+        for i in 0..<8 { value |= UInt64(data[position + i]) << (i * 8) }
+        return value
+    }
+
+    mutating func readF32() -> Float {
+        Float(bitPattern: readU32())
+    }
+
+    /// Reads a length prefixed string, refusing anything longer than the field
+    /// is ever allowed to be.
+    mutating func readString(maxLength: Int = ProtocolVersion.maxStringBytes) -> String {
+        let length = Int(readU16())
+        guard ok else { return "" }
+        guard length <= maxLength, require(length) else {
+            ok = false
+            return ""
+        }
+        defer { position += length }
+        return String(decoding: data[position..<(position + length)], as: UTF8.self)
+    }
+
+    mutating func readBlob(maxLength: Int) -> [UInt8] {
+        let length = Int(readU32())
+        guard ok else { return [] }
+        guard length <= maxLength, require(length) else {
+            ok = false
+            return []
+        }
+        defer { position += length }
+        return Array(data[position..<(position + length)])
+    }
+
+    /// Reads an element count and refuses anything above the schema limit
+    /// before the caller reserves storage for it.
+    mutating func readCount(max: Int) -> Int {
+        let count = Int(readU32())
+        guard ok else { return 0 }
+        guard count <= max else {
+            ok = false
+            return 0
+        }
+        return count
+    }
+
+    mutating func readMode() -> DisplayMode? {
+        let mode = DisplayMode(width: readU32(), height: readU32(), refreshHz: readU32())
+        guard ok else { return nil }
+        // Validated here rather than at use, so an out of range geometry never
+        // reaches the decoder or the renderer.
+        guard mode.width >= 640, mode.width <= 7680,
+              mode.height >= 480, mode.height <= 4320,
+              mode.refreshHz >= 24, mode.refreshHz <= 240 else {
+            ok = false
+            return nil
+        }
+        return mode
+    }
+}
+
+// MARK: - Writer
+
+struct ByteWriter {
+    private(set) var bytes: [UInt8] = []
+
+    mutating func writeU8(_ value: UInt8) { bytes.append(value) }
+
+    mutating func writeU16(_ value: UInt16) {
+        bytes.append(UInt8(value & 0xFF))
+        bytes.append(UInt8((value >> 8) & 0xFF))
+    }
+
+    mutating func writeU32(_ value: UInt32) {
+        for i in 0..<4 { bytes.append(UInt8((value >> (i * 8)) & 0xFF)) }
+    }
+
+    mutating func writeU64(_ value: UInt64) {
+        for i in 0..<8 { bytes.append(UInt8((value >> (i * 8)) & 0xFF)) }
+    }
+
+    mutating func writeF32(_ value: Float) { writeU32(value.bitPattern) }
+
+    mutating func writeString(_ value: String) {
+        let utf8 = Array(value.utf8.prefix(ProtocolVersion.maxStringBytes))
+        writeU16(UInt16(utf8.count))
+        bytes.append(contentsOf: utf8)
+    }
+
+    mutating func writeBlob(_ value: [UInt8]) {
+        writeU32(UInt32(value.count))
+        bytes.append(contentsOf: value)
+    }
+
+    mutating func writeMode(_ mode: DisplayMode) {
+        writeU32(mode.width)
+        writeU32(mode.height)
+        writeU32(mode.refreshHz)
+    }
+}
+
+// MARK: - Control header
+
+struct ControlHeader {
+    var version: UInt16 = ProtocolVersion.current
+    var type: ControlType
+    var payloadLength: UInt32
+    var sequence: UInt32
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeU32(ProtocolVersion.controlMagic)
+        writer.writeU16(version)
+        writer.writeU16(type.rawValue)
+        writer.writeU32(payloadLength)
+        writer.writeU32(sequence)
+        return writer.bytes
+    }
+
+    /// Returns nil for a short buffer, a wrong magic, an unsupported version,
+    /// an unknown type, or a payload longer than the protocol allows. Nothing
+    /// is ever allocated on the strength of an unvalidated header.
+    static func decode(_ data: [UInt8]) -> ControlHeader? {
+        guard data.count >= ProtocolVersion.controlHeaderBytes else { return nil }
+        var reader = ByteReader(Array(data.prefix(ProtocolVersion.controlHeaderBytes)))
+
+        let magic = reader.readU32()
+        let version = reader.readU16()
+        let rawType = reader.readU16()
+        let payloadLength = reader.readU32()
+        let sequence = reader.readU32()
+
+        guard reader.ok,
+              magic == ProtocolVersion.controlMagic,
+              version >= ProtocolVersion.minimumSupported,
+              version <= ProtocolVersion.current,
+              let type = ControlType(rawValue: rawType),
+              payloadLength <= UInt32(ProtocolVersion.maxControlPayloadBytes)
+        else { return nil }
+
+        return ControlHeader(version: version, type: type,
+                             payloadLength: payloadLength, sequence: sequence)
+    }
+}
