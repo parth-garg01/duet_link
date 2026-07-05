@@ -57,3 +57,9 @@ struct IdleTimerModifier: ViewModifier {
         }
     }
 }
+
+extension View {
+    func keepScreenAwake(_ disabled: Bool) -> some View {
+        modifier(IdleTimerModifier(disabled: disabled))
+    }
+}
