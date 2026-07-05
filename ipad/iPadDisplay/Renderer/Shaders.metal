@@ -59,3 +59,13 @@ fragment float4 nv12_to_rgb_fragment(VertexOut in [[stage_in]],
 
     return float4(saturate(rgb), 1.0);
 }
+
+// Used when the source is already RGB, which happens only with the diagnostics
+// test pattern rather than in a normal session.
+fragment float4 passthrough_fragment(VertexOut in [[stage_in]],
+                                     texture2d<float, access::sample> colorTexture [[texture(0)]]) {
+    constexpr sampler textureSampler(mag_filter::linear,
+                                     min_filter::linear,
+                                     address::clamp_to_edge);
+    return colorTexture.sample(textureSampler, in.textureCoordinate);
+}
