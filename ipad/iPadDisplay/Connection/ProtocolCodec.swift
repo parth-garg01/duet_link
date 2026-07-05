@@ -513,3 +513,98 @@ struct StreamParametersMessage {
                                        baseTimestampUs: baseTimestamp)
     }
 }
+
+struct PingMessage {
+    var sentUs: UInt64
+    var sequence: UInt32
+
+    static func decode(_ reader: inout ByteReader) -> PingMessage? {
+        let sentUs = reader.readU64()
+        let sequence = reader.readU32()
+        guard reader.ok else { return nil }
+        return PingMessage(sentUs: sentUs, sequence: sequence)
+    }
+}
+
+struct PongMessage {
+    var originalSentUs: UInt64
+    var repliedUs: UInt64
+    var sequence: UInt32
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeU64(originalSentUs)
+        writer.writeU64(repliedUs)
+        writer.writeU32(sequence)
+        return writer.bytes
+    }
+}
+
+struct DisconnectMessage {
+    var reason: DisconnectReason
+    var detail: String
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeU16(reason.rawValue)
+        writer.writeString(detail)
+        return writer.bytes
+    }
+
+    static func decode(_ reader: inout ByteReader) -> DisconnectMessage? {
+        let rawReason = reader.readU16()
+        let detail = reader.readString()
+        guard reader.ok, let reason = DisconnectReason(rawValue: rawReason) else { return nil }
+        return DisconnectMessage(reason: reason, detail: detail)
+    }
+}
+
+struct TelemetryReportMessage {
+    var decodedFps: Float = 0
+    var renderedFps: Float = 0
+    var decodeMs: Float = 0
+    var renderMs: Float = 0
+    var rttMs: Float = 0
+    var framesReceived: UInt32 = 0
+    var framesDropped: UInt32 = 0
+    var framesIncomplete: UInt32 = 0
+    var packetsLost: UInt32 = 0
+    var jitterUs: UInt32 = 0
+    var bytesReceivedPerSecond: UInt32 = 0
+    var queueDepth: UInt32 = 0
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeF32(decodedFps)
+        writer.writeF32(renderedFps)
+        writer.writeF32(decodeMs)
+        writer.writeF32(renderMs)
+        writer.writeF32(rttMs)
+        writer.writeU32(framesReceived)
+        writer.writeU32(framesDropped)
+        writer.writeU32(framesIncomplete)
+        writer.writeU32(packetsLost)
+        writer.writeU32(jitterUs)
+        writer.writeU32(bytesReceivedPerSecond)
+        writer.writeU32(queueDepth)
+        return writer.bytes
+    }
+}
+
+struct KeyframeRequestMessage {
+    enum Reason: UInt16 {
+        case startup = 0
+        case loss = 1
+        case decoderReset = 2
+    }
+
+    var lastGoodFrameID: UInt32
+    var reason: Reason
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeU32(lastGoodFrameID)
+        writer.writeU16(reason.rawValue)
+        return writer.bytes
+    }
+}
