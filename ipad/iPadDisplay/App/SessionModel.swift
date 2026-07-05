@@ -359,3 +359,17 @@ final class SessionModel: ObservableObject {
         controlChannel.send(type: .keyframeRequest, payload: request.encoded())
     }
 }
+
+// MARK: - Telemetry shown in the UI
+
+struct ClientTelemetry {
+    var rttMs: Float = 0
+    var decodedFps: Float = 0
+    var renderedFps: Float = 0
+    var decodeMs: Float = 0
+    var renderMs: Float = 0
+    var megabitsPerSecond: Double = 0
+    var framesReceived: UInt32 = 0
+    var framesIncomplete: UInt32 = 0
+    var jitterMs: Double = 0
+}
