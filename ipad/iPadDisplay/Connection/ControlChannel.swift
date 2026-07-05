@@ -38,3 +38,10 @@ enum ControlChannelError: Error, LocalizedError {
         }
     }
 }
+
+@MainActor
+protocol ControlChannelDelegate: AnyObject {
+    func controlChannel(_ channel: ControlChannel, didReceive message: ControlMessage)
+    func controlChannel(_ channel: ControlChannel, didFailWith error: ControlChannelError)
+    func controlChannelDidConnect(_ channel: ControlChannel)
+}
