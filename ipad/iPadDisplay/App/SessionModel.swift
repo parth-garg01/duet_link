@@ -550,3 +550,22 @@ extension SessionModel: MediaChannelDelegate {
         errorMessage = message
     }
 }
+
+// MARK: - Decoder
+
+extension SessionModel: VideoDecoderDelegate {
+    func decoder(_ decoder: VideoToolboxDecoder, didDecode frame: DecodedFrame) {
+        decodedFrameCount &+= 1
+        decodedInWindow += 1
+        // A short running mean, so the reported figure tracks the current state
+        // rather than the whole session.
+        decodeTimeAccumulator += (frame.decodeMilliseconds - decodeTimeAccumulator) / 30.0
+        isHardwareDecoding = decoder.isHardwareAccelerated
+
+        renderer?.enqueue(frame: frame)
+    }
+
+    func decoderNeedsKeyframe(_ decoder: VideoToolboxDecoder, reason: String) {
+        requestKeyframe(reason: .decoderReset, lastGoodFrameID: 0)
+    }
+}
