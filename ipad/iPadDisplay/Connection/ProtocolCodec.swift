@@ -435,3 +435,81 @@ struct AuthResponseMessage {
         return writer.bytes
     }
 }
+
+struct AuthResultMessage {
+    var authenticated: Bool
+    var reason: DisconnectReason
+    var sessionTtlSeconds: UInt32
+    var mediaPort: UInt16
+    var mediaToken: UInt32
+
+    static func decode(_ reader: inout ByteReader) -> AuthResultMessage? {
+        let authenticated = reader.readU8() != 0
+        let rawReason = reader.readU16()
+        let ttl = reader.readU32()
+        let mediaPort = reader.readU16()
+        let mediaToken = reader.readU32()
+        guard reader.ok, let reason = DisconnectReason(rawValue: rawReason) else { return nil }
+        guard !authenticated || mediaPort != 0 else { return nil }
+        return AuthResultMessage(authenticated: authenticated, reason: reason,
+                                 sessionTtlSeconds: ttl, mediaPort: mediaPort,
+                                 mediaToken: mediaToken)
+    }
+}
+
+struct DisplayConfigMessage {
+    var mode: DisplayMode
+    var orientation: Orientation
+    var scaleFactor: Float
+    var codec: CodecID
+    var targetBitrateKbps: UInt32
+
+    func encoded() -> [UInt8] {
+        var writer = ByteWriter()
+        writer.writeMode(mode)
+        writer.writeU8(orientation.rawValue)
+        writer.writeF32(scaleFactor)
+        writer.writeU16(codec.rawValue)
+        writer.writeU32(targetBitrateKbps)
+        return writer.bytes
+    }
+}
+
+struct DisplayConfigAckMessage {
+    var accepted: Bool
+    var grantedMode: DisplayMode
+    var codec: CodecID
+    var grantedBitrateKbps: UInt32
+    var message: String
+
+    static func decode(_ reader: inout ByteReader) -> DisplayConfigAckMessage? {
+        let accepted = reader.readU8() != 0
+        guard let mode = reader.readMode() else { return nil }
+        let rawCodec = reader.readU16()
+        let bitrate = reader.readU32()
+        let message = reader.readString()
+        guard reader.ok, let codec = CodecID(rawValue: rawCodec) else { return nil }
+        return DisplayConfigAckMessage(accepted: accepted, grantedMode: mode, codec: codec,
+                                       grantedBitrateKbps: bitrate, message: message)
+    }
+}
+
+struct StreamParametersMessage {
+    var mode: DisplayMode
+    var codec: CodecID
+    var bitrateKbps: UInt32
+    var keyframeIntervalFrames: UInt32
+    var baseTimestampUs: UInt64
+
+    static func decode(_ reader: inout ByteReader) -> StreamParametersMessage? {
+        guard let mode = reader.readMode() else { return nil }
+        let rawCodec = reader.readU16()
+        let bitrate = reader.readU32()
+        let keyframeInterval = reader.readU32()
+        let baseTimestamp = reader.readU64()
+        guard reader.ok, let codec = CodecID(rawValue: rawCodec) else { return nil }
+        return StreamParametersMessage(mode: mode, codec: codec, bitrateKbps: bitrate,
+                                       keyframeIntervalFrames: keyframeInterval,
+                                       baseTimestampUs: baseTimestamp)
+    }
+}
