@@ -115,3 +115,155 @@ bool SessionController::StartAdvertising() {
   config.txt_records["busy"] = "0";
   return mdns_.Start(config);
 }
+
+void SessionController::StopAdvertising() { mdns_.Stop(); }
+
+void SessionController::UpdateAdvertisedAvailability(bool busy) {
+  mdns_.UpdateTxtRecord("busy", busy ? "1" : "0");
+}
+
+void SessionController::AcceptLoop() {
+  IPD_DEBUG(kSubsystem, "accept loop started");
+
+  while (running_.load()) {
+    bool timed_out = false;
+    transport::TcpSocket socket = listener_.Accept(500, timed_out);
+    if (timed_out || !socket.valid()) continue;
+
+    const transport::Endpoint peer = socket.peer();
+
+    // Version one supports one iPad. A second connection is refused politely
+    // rather than being allowed to disturb the session already running.
+    if (session_active_.load()) {
+      IPD_WARN(kSubsystem, "refusing a second connection from %s, a session is already active",
+               peer.ToString().c_str());
+      transport::ControlChannel channel(std::move(socket));
+      protocol::DisconnectMessage message;
+      message.reason = protocol::DisconnectReason::kReplacedBySession;
+      message.detail = "This computer already has an iPad connected.";
+      channel.SendMessage(protocol::ControlType::kDisconnect, message);
+      channel.Close();
+      continue;
+    }
+
+    IPD_INFO(kSubsystem, "connection from %s", peer.ToString().c_str());
+    session_active_.store(true);
+    UpdateAdvertisedAvailability(true);
+
+    RunSession(std::move(socket));
+
+    session_active_.store(false);
+    UpdateAdvertisedAvailability(false);
+  }
+
+  IPD_DEBUG(kSubsystem, "accept loop finished");
+}
+
+void SessionController::RunSession(transport::TcpSocket socket) {
+  transport::ControlChannel channel(std::move(socket));
+  session_should_end_.store(false);
+
+  session_.Reset();
+  diagnostics_.Reset();
+  previous_telemetry_ = ClientTelemetry();
+  last_pong_us_ = ipd::common::NowMicros();
+
+  session_.TransitionTo(SessionState::kConnecting, "client connected");
+  session_.record().started_unix = ipd::common::UnixSeconds();
+
+  protocol::HelloMessage hello;
+  if (!DoHello(channel, hello)) {
+    TeardownSession();
+    return;
+  }
+
+  session_.TransitionTo(SessionState::kAuthenticating, "handshake accepted");
+
+  const bool known = paired_devices_.IsPaired(hello.device_id);
+  const bool authenticated = known ? DoAuthenticate(channel, hello) : DoPair(channel, hello);
+  if (!authenticated) {
+    TeardownSession();
+    return;
+  }
+
+  session_.TransitionTo(SessionState::kConnected, "authenticated");
+
+  if (!DoCapabilities(channel)) {
+    TeardownSession();
+    return;
+  }
+  if (!DoDisplayConfig(channel)) {
+    TeardownSession();
+    return;
+  }
+  if (!StartStreaming(channel)) {
+    TeardownSession();
+    return;
+  }
+
+  // Main session loop. Everything after this point is steady state: control
+  // messages in, pings out, telemetry aggregated, quality adjusted.
+  std::uint64_t last_ping_us = ipd::common::NowMicros();
+  std::uint64_t last_telemetry_us = last_ping_us;
+  std::uint64_t last_summary_us = last_ping_us;
+
+  while (running_.load() && !session_should_end_.load() && session_.IsActive() &&
+         session_.state() != SessionState::kDisconnecting) {
+    transport::ControlMessage message;
+    transport::ChannelError error = transport::ChannelError::kNone;
+
+    if (channel.Receive(message, kReceiveSliceMs, error)) {
+      HandleControlMessage(channel, message);
+    } else if (error != transport::ChannelError::kTimeout) {
+      if (error == transport::ChannelError::kPeerClosed) {
+        IPD_INFO(kSubsystem, "the iPad closed the connection");
+        session_.Fail(protocol::DisconnectReason::kNormal, "the client disconnected");
+      } else {
+        session_.Fail(protocol::DisconnectReason::kMalformedMessage,
+                      transport::ChannelErrorName(error));
+      }
+      break;
+    }
+
+    const std::uint64_t now = ipd::common::NowMicros();
+
+    if (now - last_ping_us >= settings_.ping_interval_ms * 1000ull) {
+      SendPing(channel);
+      last_ping_us = now;
+    }
+
+    // A client that has stopped answering pings is gone even though the socket
+    // has not noticed yet. Wi-Fi dropouts look exactly like this.
+    if (now - last_pong_us_ > settings_.control_timeout_ms * 1000ull) {
+      IPD_WARN(kSubsystem, "no response from the iPad for %u ms, ending the session",
+               settings_.control_timeout_ms);
+      session_.Fail(protocol::DisconnectReason::kTimeout,
+                    "The iPad stopped responding. It may have left the network or gone to "
+                    "sleep.");
+      break;
+    }
+
+    if (now - last_telemetry_us >= 500000ull) {
+      TelemetryTick(channel);
+      last_telemetry_us = now;
+    }
+
+    if (now - last_summary_us >= 10000000ull) {
+      // One summary line every ten seconds keeps a long session's log useful
+      // without turning it into a flood.
+      IPD_INFO(kSubsystem, "%s", diagnostics_.FormatSummaryLine().c_str());
+      last_summary_us = now;
+    }
+  }
+
+  // Tell the client why, when the socket still allows it.
+  if (channel.connected()) {
+    protocol::DisconnectMessage message;
+    message.reason = session_.disconnect_reason();
+    message.detail = session_.disconnect_detail();
+    channel.SendMessage(protocol::ControlType::kDisconnect, message);
+  }
+
+  channel.Close();
+  TeardownSession();
+}
