@@ -878,3 +878,91 @@ void SessionController::SendPing(transport::ControlChannel& channel) {
   ping.sequence = ++ping_sequence_;
   channel.SendMessage(protocol::ControlType::kPing, ping);
 }
+
+void SessionController::TelemetryTick(transport::ControlChannel&) {
+  diagnostics_.UpdatePipeline(pipeline_.stats());
+  diagnostics_.SetState(session_.state());
+}
+
+void SessionController::TeardownSession() {
+  // Order matters. The pipeline is stopped before the display is removed, so
+  // the capture backend is not reading an output that is being torn down.
+  pipeline_.Stop();
+  media_sender_.ClearDestination();
+  display_.Remove();
+
+  const auto stats = pipeline_.stats();
+  auto& record = session_.record();
+  record.ended_unix = ipd::common::UnixSeconds();
+  record.frames_streamed = stats.frames_sent;
+  record.frames_dropped = stats.frames_dropped_slot + stats.frames_dropped_source;
+  record.average_fps = stats.encoded_fps;
+  record.average_latency_ms = stats.host_total_us / 1000.0;
+
+  IPD_INFO(kSubsystem,
+           "session ended id=%s device=%s duration=%llus resolution=%ux%u frames=%llu "
+           "dropped=%llu reason=%s detail=%s",
+           record.session_id.c_str(), record.device_name.c_str(),
+           static_cast<unsigned long long>(record.ended_unix > record.started_unix
+                                               ? record.ended_unix - record.started_unix
+                                               : 0),
+           record.width, record.height,
+           static_cast<unsigned long long>(record.frames_streamed),
+           static_cast<unsigned long long>(record.frames_dropped),
+           protocol::DisconnectReasonName(record.disconnect_reason),
+           record.disconnect_detail.empty() ? "-" : record.disconnect_detail.c_str());
+
+  session_.TransitionTo(SessionState::kDisconnecting, "tearing down");
+  session_.TransitionTo(SessionState::kDisconnected, "session over");
+  diagnostics_.SetState(SessionState::kDisconnected);
+
+  ipd::common::ClearLogContext();
+  media_token_ = 0;
+  session_id_.clear();
+  device_id_.clear();
+  device_name_.clear();
+}
+
+void SessionController::DisconnectCurrentSession(protocol::DisconnectReason reason,
+                                                 const std::string& detail) {
+  if (!session_active_.load()) return;
+  session_.Fail(reason, detail);
+  session_should_end_.store(true);
+}
+
+void SessionController::Stop() {
+  if (!running_.exchange(false)) return;
+
+  session_should_end_.store(true);
+  StopAdvertising();
+  listener_.Close();
+
+  if (accept_thread_.joinable()) accept_thread_.join();
+
+  // Belt and braces. TeardownSession has almost certainly already done this,
+  // but leaving a virtual display behind on shutdown would be the single worst
+  // failure this product could have.
+  pipeline_.Stop();
+  display_.Remove();
+  media_sender_.Close();
+
+  paired_devices_.Save(paired_devices_path_);
+  IPD_INFO(kSubsystem, "controller stopped");
+}
+
+bool SessionController::ForgetDevice(const std::string& device_id) {
+  if (!paired_devices_.Remove(device_id)) return false;
+  paired_devices_.Save(paired_devices_path_);
+  IPD_INFO(kSubsystem, "forgot device %s", device_id.c_str());
+  return true;
+}
+
+std::vector<ipd::common::PairedDevice> SessionController::PairedDevices() const {
+  return paired_devices_.All();
+}
+
+std::string SessionController::listen_address() const { return local_address_; }
+
+std::uint16_t SessionController::control_port() const { return listener_.port(); }
+
+}  // namespace ipd::controller
