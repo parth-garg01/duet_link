@@ -46,3 +46,19 @@ NetworkGrade AdaptiveQualityController::Grade(const QualityInputs& inputs) {
   if (loss > 0.005f || inputs.rtt_ms > 12.0f) return NetworkGrade::kGood;
   return NetworkGrade::kExcellent;
 }
+
+void AdaptiveQualityController::Configure(const Limits& limits,
+                                          std::uint32_t starting_bitrate_kbps) {
+  limits_ = limits;
+  current_bitrate_kbps_ =
+      std::clamp(starting_bitrate_kbps, limits.min_bitrate_kbps, limits.max_bitrate_kbps);
+  current_frame_rate_ = limits.target_frame_rate;
+  Reset();
+}
+
+void AdaptiveQualityController::Reset() {
+  healthy_streak_ = 0;
+  degraded_streak_ = 0;
+  evaluations_since_change_ = 0;
+  grade_ = NetworkGrade::kGood;
+}
