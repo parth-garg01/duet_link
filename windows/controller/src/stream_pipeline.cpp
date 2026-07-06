@@ -261,3 +261,54 @@ void StreamPipeline::SetErrorCallback(ErrorCallback callback) {
   std::lock_guard<std::mutex> lock(error_mutex_);
   error_callback_ = std::move(callback);
 }
+
+std::string StreamPipeline::last_error() const {
+  std::lock_guard<std::mutex> lock(error_mutex_);
+  return last_error_;
+}
+
+std::vector<std::uint8_t> StreamPipeline::parameter_sets() const {
+  return encoder_ ? encoder_->parameter_sets() : std::vector<std::uint8_t>();
+}
+
+PipelineStats StreamPipeline::stats() const {
+  PipelineStats s;
+
+  const auto capture_summary = capture_latency_.Snapshot();
+  const auto encode_summary = encode_latency_.Snapshot();
+  const auto send_summary = send_latency_.Snapshot();
+  const auto total_summary = host_total_latency_.Snapshot();
+
+  s.capture_us = capture_summary.mean_us;
+  s.encode_us = encode_summary.mean_us;
+  s.send_us = send_summary.mean_us;
+  s.host_total_us = total_summary.mean_us;
+  s.p95_host_total_us = static_cast<double>(total_summary.p95_us);
+  s.p99_host_total_us = static_cast<double>(total_summary.p99_us);
+
+  s.capture_fps = capture_rate_.rate();
+  s.encoded_fps = encode_rate_.rate();
+  s.frames_captured = capture_rate_.total();
+  s.frames_sent = frames_sent_.load();
+  s.frames_dropped_slot = frame_slot_.dropped();
+  s.frames_dropped_source = frames_dropped_source_.load();
+  s.errors = errors_.load();
+  s.current_bitrate_kbps = current_bitrate_kbps_.load();
+  s.capture_backend = source_ ? source_->name() : "none";
+
+  if (encoder_) {
+    const auto encoder_stats = encoder_->stats();
+    s.frames_encoded = encoder_stats.frames_encoded;
+    s.keyframes = encoder_stats.keyframes_emitted;
+    s.encoder_is_hardware = encoder_stats.hardware_accelerated;
+    s.encoder_name = encoder_stats.implementation_name.empty() ? encoder_->name()
+                                                              : encoder_stats.implementation_name;
+  }
+
+  if (sender_ != nullptr) {
+    s.sent_megabits_per_second = sender_->stats().megabits_per_second;
+  }
+  return s;
+}
+
+}  // namespace ipd::controller
