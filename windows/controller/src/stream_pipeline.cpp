@@ -190,3 +190,74 @@ void StreamPipeline::OnEncodedPacket(encoder::EncodedPacket&& packet) {
 void StreamPipeline::RequestKeyframe() {
   if (encoder_) encoder_->RequestKeyframe();
 }
+
+bool StreamPipeline::SetBitrate(std::uint32_t bitrate_kbps) {
+  if (!encoder_) return false;
+  if (bitrate_kbps < config_.min_bitrate_kbps) bitrate_kbps = config_.min_bitrate_kbps;
+  if (bitrate_kbps > config_.max_bitrate_kbps) bitrate_kbps = config_.max_bitrate_kbps;
+
+  if (!encoder_->SetBitrate(bitrate_kbps)) return false;
+  current_bitrate_kbps_.store(bitrate_kbps);
+
+  if (sender_ != nullptr) {
+    const std::uint64_t bytes_per_second =
+        (static_cast<std::uint64_t>(bitrate_kbps) * 1000ull / 8ull) * 3ull / 2ull;
+    sender_->SetPacingRate(bytes_per_second);
+  }
+  return true;
+}
+
+void StreamPipeline::Stop() {
+  if (!running_.exchange(false)) {
+    // Still tear down anything a failed Start left behind.
+    if (encoder_) {
+      encoder_->Close();
+      encoder_.reset();
+    }
+    if (source_) {
+      source_->Stop();
+      source_.reset();
+    }
+    return;
+  }
+
+  stopping_.store(true);
+  // Closing the slot wakes the encode thread out of its wait so it can exit
+  // instead of blocking for the full timeout.
+  frame_slot_.Close();
+
+  if (capture_thread_.joinable()) capture_thread_.join();
+  if (encode_thread_.joinable()) encode_thread_.join();
+
+  if (encoder_) {
+    encoder_->Close();
+    encoder_.reset();
+  }
+  if (source_) {
+    source_->Stop();
+    source_.reset();
+  }
+  sender_ = nullptr;
+
+  IPD_INFO(kSubsystem, "pipeline stopped frames_sent=%llu dropped_in_slot=%llu errors=%llu",
+           static_cast<unsigned long long>(frames_sent_.load()),
+           static_cast<unsigned long long>(frame_slot_.dropped()),
+           static_cast<unsigned long long>(errors_.load()));
+}
+
+void StreamPipeline::ReportError(protocol::DisconnectReason reason, const std::string& detail) {
+  ErrorCallback callback;
+  {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    last_error_ = detail;
+    callback = error_callback_;
+  }
+  errors_.fetch_add(1);
+  IPD_ERROR(kSubsystem, "%s", detail.c_str());
+  if (callback) callback(reason, detail);
+}
+
+void StreamPipeline::SetErrorCallback(ErrorCallback callback) {
+  std::lock_guard<std::mutex> lock(error_mutex_);
+  error_callback_ = std::move(callback);
+}
