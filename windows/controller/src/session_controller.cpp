@@ -678,3 +678,203 @@ bool SessionController::DoDisplayConfig(transport::ControlChannel& channel) {
 
   return channel.SendMessage(protocol::ControlType::kDisplayConfigAck, ack);
 }
+
+bool SessionController::StartStreaming(transport::ControlChannel& channel) {
+  transport::ControlMessage message;
+  transport::ChannelError error = transport::ChannelError::kNone;
+
+  if (!channel.Receive(message, kHandshakeTimeoutMs, error) ||
+      message.header.type != protocol::ControlType::kStartStream) {
+    session_.Fail(protocol::DisconnectReason::kTimeout, "The iPad never asked to start the stream.");
+    return false;
+  }
+
+  // The client's media endpoint is its control address paired with the port it
+  // reported. Taking the address from the socket rather than from the message
+  // means a client cannot direct the stream at a third party.
+  transport::Endpoint destination{channel.peer().address, protocol::kDefaultMediaPort};
+  media_sender_.SetDestination(destination, media_token_);
+
+  PipelineConfig pipeline_config;
+  pipeline_config.capture_backend = settings_.capture_backend;
+  pipeline_config.display_device_name = display_.display_device_name();
+  pipeline_config.width = granted_mode_.width;
+  pipeline_config.height = granted_mode_.height;
+  pipeline_config.refresh_hz = granted_mode_.refresh_hz;
+  pipeline_config.bitrate_kbps = session_.record().bitrate_kbps;
+  pipeline_config.min_bitrate_kbps = settings_.min_bitrate_kbps;
+  pipeline_config.max_bitrate_kbps = settings_.max_bitrate_kbps;
+  pipeline_config.keyframe_interval_frames = settings_.keyframe_interval_frames;
+  pipeline_config.prefer_hardware_encoder = settings_.prefer_hardware_encoder;
+
+  pipeline_.SetErrorCallback([this](protocol::DisconnectReason reason, const std::string& detail) {
+    session_.Fail(reason, detail);
+    session_should_end_.store(true);
+  });
+
+  if (!pipeline_.Start(pipeline_config, &media_sender_)) {
+    protocol::DisconnectMessage disconnect;
+    disconnect.reason = protocol::DisconnectReason::kEncoderFailed;
+    disconnect.detail = pipeline_.last_error();
+    channel.SendMessage(protocol::ControlType::kDisconnect, disconnect);
+    session_.Fail(protocol::DisconnectReason::kEncoderFailed, pipeline_.last_error());
+    return false;
+  }
+
+  AdaptiveQualityController::Limits limits;
+  limits.min_bitrate_kbps = settings_.min_bitrate_kbps;
+  limits.max_bitrate_kbps = settings_.max_bitrate_kbps;
+  limits.target_frame_rate = granted_mode_.refresh_hz;
+  limits.width = granted_mode_.width;
+  limits.height = granted_mode_.height;
+  quality_.Configure(limits, session_.record().bitrate_kbps);
+
+  protocol::StreamParametersMessage parameters;
+  parameters.mode = granted_mode_;
+  parameters.codec = protocol::CodecId::kH264;
+  parameters.bitrate_kbps = session_.record().bitrate_kbps;
+  parameters.keyframe_interval_frames = settings_.keyframe_interval_frames;
+  parameters.base_timestamp_us = ipd::common::NowMicros();
+  channel.SendMessage(protocol::ControlType::kStreamParameters, parameters);
+
+  session_.TransitionTo(SessionState::kStreaming, "pipeline started");
+  diagnostics_.SetState(SessionState::kStreaming);
+  return true;
+}
+
+void SessionController::HandleControlMessage(transport::ControlChannel& channel,
+                                             const transport::ControlMessage& message) {
+  switch (message.header.type) {
+    case protocol::ControlType::kPong: {
+      protocol::PongMessage pong;
+      auto reader = message.reader();
+      if (!protocol::PongMessage::Decode(reader, pong)) break;
+      last_pong_us_ = ipd::common::NowMicros();
+      if (last_pong_us_ > pong.original_sent_us) {
+        const float rtt_ms =
+            static_cast<float>(last_pong_us_ - pong.original_sent_us) / 1000.0f;
+        diagnostics_.SetRoundTripMs(rtt_ms);
+      }
+      break;
+    }
+
+    case protocol::ControlType::kPing: {
+      protocol::PingMessage ping;
+      auto reader = message.reader();
+      if (!protocol::PingMessage::Decode(reader, ping)) break;
+      protocol::PongMessage pong;
+      pong.original_sent_us = ping.sent_us;
+      pong.replied_us = ipd::common::NowMicros();
+      pong.sequence = ping.sequence;
+      channel.SendMessage(protocol::ControlType::kPong, pong);
+      last_pong_us_ = ipd::common::NowMicros();
+      break;
+    }
+
+    case protocol::ControlType::kTelemetryReport: {
+      protocol::TelemetryReportMessage report;
+      auto reader = message.reader();
+      if (!protocol::TelemetryReportMessage::Decode(reader, report)) break;
+
+      ClientTelemetry telemetry;
+      telemetry.valid = true;
+      telemetry.decoded_fps = report.decoded_fps;
+      telemetry.rendered_fps = report.rendered_fps;
+      telemetry.decode_ms = report.decode_ms;
+      telemetry.render_ms = report.render_ms;
+      telemetry.rtt_ms = report.rtt_ms;
+      telemetry.frames_received = report.frames_received;
+      telemetry.frames_dropped = report.frames_dropped;
+      telemetry.frames_incomplete = report.frames_incomplete;
+      telemetry.packets_lost = report.packets_lost;
+      telemetry.jitter_us = report.jitter_us;
+      telemetry.bytes_received_per_second = report.bytes_received_per_second;
+      telemetry.queue_depth = report.queue_depth;
+      telemetry.received_at_us = ipd::common::NowMicros();
+
+      diagnostics_.UpdateClientTelemetry(telemetry);
+      last_pong_us_ = telemetry.received_at_us;  // telemetry proves liveness too
+
+      if (settings_.adaptive_quality) {
+        QualityInputs inputs;
+        inputs.rtt_ms = report.rtt_ms;
+        inputs.client_decoded_fps = report.decoded_fps;
+        inputs.client_queue_depth = report.queue_depth;
+        // Deltas, so a long session's totals do not swamp the current picture.
+        inputs.packets_lost_delta =
+            report.packets_lost > previous_telemetry_.packets_lost
+                ? report.packets_lost - previous_telemetry_.packets_lost
+                : 0;
+        inputs.frames_incomplete_delta =
+            report.frames_incomplete > previous_telemetry_.frames_incomplete
+                ? report.frames_incomplete - previous_telemetry_.frames_incomplete
+                : 0;
+        inputs.frames_received_delta =
+            report.frames_received > previous_telemetry_.frames_received
+                ? report.frames_received - previous_telemetry_.frames_received
+                : 0;
+
+        const auto decision = quality_.Evaluate(inputs);
+        diagnostics_.SetGrade(decision.grade);
+        if (decision.change_bitrate) pipeline_.SetBitrate(decision.bitrate_kbps);
+        if (decision.request_keyframe) pipeline_.RequestKeyframe();
+      }
+
+      previous_telemetry_ = telemetry;
+      break;
+    }
+
+    case protocol::ControlType::kKeyframeRequest: {
+      protocol::KeyframeRequestMessage request;
+      auto reader = message.reader();
+      if (!protocol::KeyframeRequestMessage::Decode(reader, request)) break;
+      IPD_DEBUG(kSubsystem, "keyframe requested by the client reason=%u", request.reason);
+      pipeline_.RequestKeyframe();
+      break;
+    }
+
+    case protocol::ControlType::kStopStream: {
+      IPD_INFO(kSubsystem, "the iPad asked to stop the stream");
+      pipeline_.Stop();
+      // Stopping the stream is not the same as disconnecting. The iPad going to
+      // the background does this, and the display stays so windows are not
+      // shuffled back and forth.
+      session_.TransitionTo(SessionState::kConnected, "client stopped the stream");
+      diagnostics_.SetState(SessionState::kConnected);
+      break;
+    }
+
+    case protocol::ControlType::kStartStream: {
+      if (session_.state() == SessionState::kConnected) {
+        IPD_INFO(kSubsystem, "the iPad asked to resume the stream");
+        StartStreaming(channel);
+      }
+      break;
+    }
+
+    case protocol::ControlType::kDisconnect: {
+      protocol::DisconnectMessage disconnect;
+      auto reader = message.reader();
+      if (protocol::DisconnectMessage::Decode(reader, disconnect)) {
+        IPD_INFO(kSubsystem, "the iPad disconnected: %s",
+                 protocol::DisconnectReasonName(disconnect.reason));
+      }
+      session_.Fail(protocol::DisconnectReason::kNormal, "the client disconnected");
+      session_should_end_.store(true);
+      break;
+    }
+
+    default:
+      IPD_DEBUG(kSubsystem, "ignoring an unexpected %s message in state %s",
+                protocol::ControlTypeName(message.header.type),
+                SessionStateName(session_.state()));
+      break;
+  }
+}
+
+void SessionController::SendPing(transport::ControlChannel& channel) {
+  protocol::PingMessage ping;
+  ping.sent_us = ipd::common::NowMicros();
+  ping.sequence = ++ping_sequence_;
+  channel.SendMessage(protocol::ControlType::kPing, ping);
+}
