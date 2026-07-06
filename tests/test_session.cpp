@@ -101,4 +101,53 @@ IPD_TEST(DisconnectingOnlyLeadsToDisconnected) {
   }
 }
 
+IPD_TEST(StreamingCanPauseBackToConnected) {
+  // The iPad going to the background stops the stream without dropping the
+  // control connection, so the display is not torn down and rebuilt.
+  SessionStateMachine machine;
+  IPD_EXPECT_TRUE(ReachStreaming(machine));
+  IPD_EXPECT_TRUE(machine.TransitionTo(SessionState::kConnected, "backgrounded"));
+  IPD_EXPECT_TRUE(machine.TransitionTo(SessionState::kStreaming, "foregrounded"));
+}
+
+IPD_TEST(FailRecordsTheFirstReasonOnly) {
+  SessionStateMachine machine;
+  ReachStreaming(machine);
+  machine.Fail(DisconnectReason::kTimeout, "the iPad stopped responding");
+  // A cascade of follow up errors must not overwrite the reason the session
+  // actually ended, which is the one worth reporting.
+  machine.Fail(DisconnectReason::kInternalError, "a later, less interesting failure");
+
+  IPD_EXPECT_TRUE(machine.disconnect_reason() == DisconnectReason::kTimeout);
+  IPD_EXPECT_STREQ(machine.disconnect_detail(), "the iPad stopped responding");
+  IPD_EXPECT_EQ(machine.record().errors, 2u);
+}
+
+IPD_TEST(ResetIsRefusedWhileActive) {
+  SessionStateMachine machine;
+  machine.TransitionTo(SessionState::kConnecting);
+  IPD_EXPECT_FALSE(machine.Reset());
+
+  machine.TransitionTo(SessionState::kDisconnecting);
+  machine.TransitionTo(SessionState::kDisconnected);
+  IPD_EXPECT_TRUE(machine.Reset());
+  IPD_EXPECT_TRUE(machine.history().empty());
+  IPD_EXPECT_TRUE(machine.disconnect_reason() == DisconnectReason::kNormal);
+}
+
+IPD_TEST(StateChangeCallbackFires) {
+  SessionStateMachine machine;
+  std::vector<std::string> observed;
+  machine.SetStateChangeCallback([&observed](SessionState from, SessionState to,
+                                             const std::string&) {
+    observed.emplace_back(std::string(SessionStateName(from)) + ">" + SessionStateName(to));
+  });
+
+  machine.TransitionTo(SessionState::kConnecting);
+  machine.TransitionTo(SessionState::kAuthenticating);
+
+  IPD_EXPECT_EQ(observed.size(), std::size_t{2});
+  IPD_EXPECT_STREQ(observed[0], "DISCONNECTED>CONNECTING");
+}
+
 IPD_TEST_MAIN("session")
