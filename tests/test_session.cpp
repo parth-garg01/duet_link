@@ -68,4 +68,37 @@ IPD_TEST(CannotSkipAuthenticationToReachStreaming) {
   IPD_EXPECT_FALSE(machine.IsAuthenticated());
 }
 
+IPD_TEST(CannotStreamDirectlyFromDisconnected) {
+  SessionStateMachine machine;
+  IPD_EXPECT_FALSE(machine.TransitionTo(SessionState::kStreaming));
+  IPD_EXPECT_FALSE(machine.TransitionTo(SessionState::kAuthenticating));
+  IPD_EXPECT_TRUE(machine.state() == SessionState::kDisconnected);
+}
+
+IPD_TEST(TransitionToSameStateIsRejected) {
+  SessionStateMachine machine;
+  IPD_EXPECT_FALSE(machine.TransitionTo(SessionState::kDisconnected));
+}
+
+IPD_TEST(AnyActiveStateCanFailToDisconnecting) {
+  // A socket can fail at any moment, so teardown must be reachable everywhere
+  // except from a session that has not begun.
+  for (SessionState from : kAllStates) {
+    // A session that has not started has nothing to tear down, and a teardown
+    // already in progress must not restart itself.
+    const bool expected =
+        from != SessionState::kDisconnected && from != SessionState::kDisconnecting;
+    IPD_EXPECT_EQ(SessionStateMachine::IsTransitionAllowed(from, SessionState::kDisconnecting),
+                  expected);
+  }
+}
+
+IPD_TEST(DisconnectingOnlyLeadsToDisconnected) {
+  for (SessionState to : kAllStates) {
+    const bool expected = to == SessionState::kDisconnected;
+    IPD_EXPECT_EQ(SessionStateMachine::IsTransitionAllowed(SessionState::kDisconnecting, to),
+                  expected);
+  }
+}
+
 IPD_TEST_MAIN("session")
