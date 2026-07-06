@@ -94,3 +94,46 @@ somewhere else.
         $answer = Read-Host 'Continue anyway? (y/N)'
         if ($answer -ne 'y') { return }
     }
+
+    Write-Host "Installing $InfPath ..."
+    & pnputil.exe /add-driver $InfPath /install
+    if ($LASTEXITCODE -ne 0) {
+        throw "pnputil failed with exit code $LASTEXITCODE. A signature problem is the usual cause."
+    }
+
+    Write-Host ''
+    Write-Host 'Installed.' -ForegroundColor Green
+    Write-Host 'Confirm with:  ipaddisplay-host.exe --check'
+}
+
+function Uninstall-Driver {
+    if (-not (Test-Administrator)) {
+        throw 'Removing a driver needs an elevated PowerShell prompt.'
+    }
+
+    # Find the published name Windows assigned, which is not the original file
+    # name and is what pnputil needs to remove it.
+    $published = (& pnputil.exe /enum-drivers) -join "`n"
+    $matches = [regex]::Matches($published,
+        'Published Name:\s+(oem\d+\.inf)[\s\S]*?Original Name:\s+ipaddisplay\.inf')
+
+    if ($matches.Count -eq 0) {
+        Write-Host 'No iPadDisplay driver package is installed.' -ForegroundColor Yellow
+        return
+    }
+
+    foreach ($match in $matches) {
+        $name = $match.Groups[1].Value
+        Write-Host "Removing $name ..."
+        & pnputil.exe /delete-driver $name /uninstall /force
+    }
+
+    Write-Host ''
+    Write-Host 'Removed.' -ForegroundColor Green
+}
+
+switch ($Action) {
+    'install'   { Install-Driver; Show-Status }
+    'uninstall' { Uninstall-Driver; Show-Status }
+    'status'    { Show-Status }
+}
