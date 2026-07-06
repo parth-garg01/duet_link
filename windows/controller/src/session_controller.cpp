@@ -533,3 +533,148 @@ bool SessionController::DoAuthenticate(transport::ControlChannel& channel,
   IPD_INFO(kSubsystem, "authenticated %s", device_name_.c_str());
   return true;
 }
+
+bool SessionController::DoCapabilities(transport::ControlChannel& channel) {
+  transport::ControlMessage message;
+  transport::ChannelError error = transport::ChannelError::kNone;
+
+  if (!channel.Receive(message, kHandshakeTimeoutMs, error) ||
+      message.header.type != protocol::ControlType::kCapabilities) {
+    session_.Fail(protocol::DisconnectReason::kTimeout,
+                  "The iPad did not report what it can display.");
+    return false;
+  }
+
+  auto reader = message.reader();
+  if (!protocol::CapabilitiesMessage::Decode(reader, client_capabilities_)) {
+    session_.Fail(protocol::DisconnectReason::kMalformedMessage,
+                  "The capabilities message could not be read.");
+    return false;
+  }
+
+  if (client_capabilities_.supported_modes.empty() ||
+      client_capabilities_.supported_codecs.empty()) {
+    session_.Fail(protocol::DisconnectReason::kMalformedMessage,
+                  "The iPad reported no usable display modes or codecs.");
+    return false;
+  }
+
+  IPD_INFO(kSubsystem, "client supports %zu mode(s), %zu codec(s), hardware decode=%d",
+           client_capabilities_.supported_modes.size(),
+           client_capabilities_.supported_codecs.size(),
+           client_capabilities_.supports_hardware_decode ? 1 : 0);
+
+  if (!client_capabilities_.supports_hardware_decode) {
+    IPD_WARN(kSubsystem,
+             "this iPad reports no hardware decoding, so the frame rate and battery life will "
+             "both be worse than expected");
+  }
+  return true;
+}
+
+protocol::DisplayMode SessionController::NegotiateMode(
+    const protocol::DisplayConfigMessage& request) const {
+  // Never simply grant what was asked for. The request has already passed range
+  // validation in the decoder, but it still has to be something this host is
+  // prepared to drive and the client said it can show.
+  auto client_supports = [this](const protocol::DisplayMode& mode) {
+    for (const auto& m : client_capabilities_.supported_modes) {
+      if (m == mode) return true;
+    }
+    return false;
+  };
+
+  for (const auto& mode : kSupportedModes) {
+    if (mode == request.mode && client_supports(mode)) return mode;
+  }
+
+  // No exact match. Take the largest supported mode that both sides can handle
+  // and that is no larger than what was requested.
+  protocol::DisplayMode best{};
+  std::uint64_t best_pixels = 0;
+  for (const auto& mode : kSupportedModes) {
+    if (!client_supports(mode)) continue;
+    if (mode.width > request.mode.width || mode.height > request.mode.height) continue;
+    const std::uint64_t pixels = static_cast<std::uint64_t>(mode.width) * mode.height;
+    if (pixels > best_pixels) {
+      best = mode;
+      best_pixels = pixels;
+    }
+  }
+  if (best_pixels > 0) return best;
+
+  // Nothing matched at all. Fall back to the configured default, which is a
+  // mode this host is known to be able to drive.
+  return protocol::DisplayMode{settings_.default_width, settings_.default_height,
+                               settings_.default_refresh_hz};
+}
+
+bool SessionController::DoDisplayConfig(transport::ControlChannel& channel) {
+  transport::ControlMessage message;
+  transport::ChannelError error = transport::ChannelError::kNone;
+
+  if (!channel.Receive(message, kHandshakeTimeoutMs, error) ||
+      message.header.type != protocol::ControlType::kDisplayConfig) {
+    session_.Fail(protocol::DisconnectReason::kTimeout,
+                  "The iPad did not ask for a display configuration.");
+    return false;
+  }
+
+  protocol::DisplayConfigMessage request;
+  auto reader = message.reader();
+  if (!protocol::DisplayConfigMessage::Decode(reader, request)) {
+    session_.Fail(protocol::DisconnectReason::kMalformedMessage,
+                  "The display configuration could not be read.");
+    return false;
+  }
+
+  granted_mode_ = NegotiateMode(request);
+
+  const std::uint32_t granted_bitrate =
+      std::clamp(request.target_bitrate_kbps, settings_.min_bitrate_kbps,
+                 std::min(settings_.max_bitrate_kbps,
+                          client_capabilities_.max_bitrate_kbps > 0
+                              ? client_capabilities_.max_bitrate_kbps
+                              : settings_.max_bitrate_kbps));
+
+  IPD_INFO(kSubsystem, "requested %ux%u@%u, granting %ux%u@%u at %u kbps", request.mode.width,
+           request.mode.height, request.mode.refresh_hz, granted_mode_.width, granted_mode_.height,
+           granted_mode_.refresh_hz, granted_bitrate);
+
+  // Creating the display is the step that either works or does not. Everything
+  // before this was negotiation; this is where Windows gains a monitor.
+  VirtualDisplayConfig display_config;
+  display_config.width = granted_mode_.width;
+  display_config.height = granted_mode_.height;
+  display_config.refresh_hz = granted_mode_.refresh_hz;
+  display_config.friendly_name = "iPadDisplay (" + device_name_ + ")";
+
+  protocol::DisplayConfigAckMessage ack;
+  ack.granted_mode = granted_mode_;
+  ack.codec = protocol::CodecId::kH264;
+  ack.granted_bitrate_kbps = granted_bitrate;
+
+  if (!display_.Create(display_config)) {
+    ack.accepted = false;
+    ack.message = display_.last_error();
+    channel.SendMessage(protocol::ControlType::kDisplayConfigAck, ack);
+    session_.Fail(protocol::DisconnectReason::kDisplayCreationFailed, display_.last_error());
+    return false;
+  }
+
+  ack.accepted = true;
+  ack.message = "Display created.";
+
+  session_.record().width = granted_mode_.width;
+  session_.record().height = granted_mode_.height;
+  session_.record().refresh_hz = granted_mode_.refresh_hz;
+  session_.record().codec = protocol::CodecId::kH264;
+  session_.record().bitrate_kbps = granted_bitrate;
+
+  diagnostics_.SetDisplayInfo(granted_mode_.width, granted_mode_.height, granted_mode_.refresh_hz,
+                              VirtualDisplayStatusName(display_.status()),
+                              Narrow(display_.display_device_name()));
+  diagnostics_.SetCodec(protocol::CodecId::kH264);
+
+  return channel.SendMessage(protocol::ControlType::kDisplayConfigAck, ack);
+}
