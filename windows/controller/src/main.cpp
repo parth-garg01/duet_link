@@ -98,3 +98,57 @@ Options ParseCommandLine(int argc, char** argv) {
   }
   return options;
 }
+
+// Everything a support conversation needs, printed in one place.
+void PrintSystemReport(const ipd::common::AppSettings& settings) {
+  std::printf("iPadDisplay system report\n");
+  std::printf("=========================\n\n");
+
+  std::printf("Virtual display driver\n");
+  std::printf("  %s\n\n", ipd::controller::VirtualDisplayManager::DriverStatusDescription().c_str());
+
+  std::printf("Capture backends available in this build\n");
+  for (const auto& backend : ipd::capture::AvailableFrameSourceBackends()) {
+    const char* note = "";
+    if (backend == "synthetic") note = "  (generated test pattern, not a display capture)";
+    if (backend == "iddcx") note = "  (preferred)";
+    std::printf("  %s%s\n", backend.c_str(), note);
+  }
+  std::printf("  configured: %s\n\n", settings.capture_backend.c_str());
+
+  std::printf("Video encoders on this machine\n");
+  const auto encoders = ipd::encoder::EnumerateEncoders();
+  if (encoders.empty()) {
+    std::printf("  none found. Streaming will not work.\n");
+  } else {
+    for (const auto& e : encoders) {
+      std::printf("  %-9s %-6s %s\n", ipd::protocol::CodecName(e.codec),
+                  e.hardware ? "hw" : "sw", e.name.c_str());
+    }
+  }
+  std::printf("\n");
+
+  std::printf("Displays currently attached\n");
+  for (const auto& name : ipd::controller::VirtualDisplayManager::EnumerateDisplayDeviceNames()) {
+    std::string narrow;
+    for (wchar_t c : name) narrow.push_back(static_cast<char>(c < 128 ? c : '?'));
+    std::printf("  %s\n", narrow.c_str());
+  }
+  std::printf("\n");
+
+  std::printf("Network interfaces\n");
+  for (const auto& info : ipd::transport::EnumerateLocalInterfaces()) {
+    std::printf("  %-18s %-16s %s\n", info.address.c_str(), info.is_wireless ? "wireless" : "wired",
+                info.name.c_str());
+  }
+  std::printf("  the iPad should be told to look for %s\n\n",
+              ipd::transport::PreferredLocalAddress().c_str());
+
+  std::printf("Ports\n");
+  std::printf("  control %u (TCP), media %u (UDP), discovery 5353 (UDP multicast)\n",
+              settings.control_port, settings.media_port);
+  std::printf(
+      "  If the iPad cannot find or reach this computer, allow iPadDisplay through Windows\n"
+      "  Firewall on private networks. No inbound rule is needed on public networks, and the\n"
+      "  application never asks for one.\n");
+}
