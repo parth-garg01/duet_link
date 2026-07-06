@@ -241,4 +241,85 @@ IPD_TEST(LossCausesABitrateDrop) {
   IPD_EXPECT_TRUE(asked_for_keyframe);
 }
 
+IPD_TEST(BitrateNeverFallsBelowTheFloor) {
+  AdaptiveQualityController controller;
+  controller.Configure(DefaultLimits(), 40000);
+
+  for (int i = 0; i < 60; ++i) {
+    controller.Evaluate(LossyInputs(0.40f, 200.0f));
+  }
+  IPD_EXPECT_TRUE(controller.current_bitrate_kbps() >= 6000u);
+}
+
+IPD_TEST(FrameRateIsTheSecondLeverNotTheFirst) {
+  AdaptiveQualityController controller;
+  controller.Configure(DefaultLimits(), 40000);
+
+  bool saw_bitrate_change_first = false;
+  bool saw_frame_rate_change = false;
+  for (int i = 0; i < 40; ++i) {
+    const auto decision = controller.Evaluate(LossyInputs(0.40f, 200.0f));
+    if (decision.change_bitrate && !saw_frame_rate_change) saw_bitrate_change_first = true;
+    if (decision.change_frame_rate) saw_frame_rate_change = true;
+  }
+  IPD_EXPECT_TRUE(saw_bitrate_change_first);
+  IPD_EXPECT_TRUE(saw_frame_rate_change);
+  IPD_EXPECT_EQ(controller.current_frame_rate(), 30u);
+}
+
+IPD_TEST(RecoveryIsSlowerThanDegradation) {
+  AdaptiveQualityController controller;
+  controller.Configure(DefaultLimits(), 40000);
+
+  // One bad patch drops the rate quickly.
+  int evaluations_to_drop = 0;
+  for (int i = 0; i < 20; ++i) {
+    ++evaluations_to_drop;
+    if (controller.Evaluate(LossyInputs(0.15f, 90.0f)).change_bitrate) break;
+  }
+
+  const std::uint32_t dropped_to = controller.current_bitrate_kbps();
+
+  // Climbing back must take noticeably longer, otherwise the result is a
+  // sawtooth that looks worse than staying low.
+  int evaluations_to_raise = 0;
+  for (int i = 0; i < 40; ++i) {
+    ++evaluations_to_raise;
+    if (controller.Evaluate(HealthyInputs()).change_bitrate) break;
+  }
+
+  IPD_EXPECT_TRUE(controller.current_bitrate_kbps() > dropped_to);
+  IPD_EXPECT_TRUE(evaluations_to_raise > evaluations_to_drop);
+}
+
+IPD_TEST(BitrateNeverExceedsTheCeiling) {
+  AdaptiveQualityController controller;
+  controller.Configure(DefaultLimits(), 78000);
+  for (int i = 0; i < 200; ++i) controller.Evaluate(HealthyInputs());
+  IPD_EXPECT_TRUE(controller.current_bitrate_kbps() <= 80000u);
+}
+
+IPD_TEST(IncompleteFramesAlwaysAskForAKeyframe) {
+  // The client cannot repair a corrupted reference frame on its own, so any
+  // incomplete frame has to earn a keyframe regardless of rate decisions.
+  AdaptiveQualityController controller;
+  controller.Configure(DefaultLimits(), 30000);
+  QualityInputs inputs = HealthyInputs();
+  inputs.frames_incomplete_delta = 1;
+  IPD_EXPECT_TRUE(controller.Evaluate(inputs).request_keyframe);
+}
+
+IPD_TEST(SteadyHealthyNetworkDoesNotThrashTheBitrate) {
+  AdaptiveQualityController controller;
+  controller.Configure(DefaultLimits(), 30000);
+
+  int changes = 0;
+  for (int i = 0; i < 30; ++i) {
+    if (controller.Evaluate(HealthyInputs()).change_bitrate) ++changes;
+  }
+  // Some climbing is expected and wanted. Reconfiguring the encoder on every
+  // single report is not.
+  IPD_EXPECT_TRUE(changes <= 6);
+}
+
 IPD_TEST_MAIN("session")
