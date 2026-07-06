@@ -267,3 +267,269 @@ void SessionController::RunSession(transport::TcpSocket socket) {
   channel.Close();
   TeardownSession();
 }
+
+bool SessionController::DoHello(transport::ControlChannel& channel,
+                                protocol::HelloMessage& hello) {
+  transport::ControlMessage message;
+  transport::ChannelError error = transport::ChannelError::kNone;
+
+  if (!channel.Receive(message, kHandshakeTimeoutMs, error)) {
+    session_.Fail(protocol::DisconnectReason::kTimeout,
+                  "The iPad connected but never introduced itself.");
+    return false;
+  }
+  if (message.header.type != protocol::ControlType::kHello) {
+    session_.Fail(protocol::DisconnectReason::kMalformedMessage,
+                  "The first message was not a handshake.");
+    return false;
+  }
+
+  auto reader = message.reader();
+  if (!protocol::HelloMessage::Decode(reader, hello)) {
+    session_.Fail(protocol::DisconnectReason::kMalformedMessage,
+                  "The handshake message could not be read.");
+    return false;
+  }
+
+  // Version is checked here rather than being trusted from the header, because
+  // the header version says how to parse and this says what the peer speaks.
+  if (hello.protocol_version < protocol::kMinimumSupportedVersion ||
+      hello.protocol_version > protocol::kProtocolVersion) {
+    IPD_WARN(kSubsystem, "protocol version mismatch: client speaks %u, this host speaks %u",
+             hello.protocol_version, protocol::kProtocolVersion);
+    protocol::DisconnectMessage disconnect;
+    disconnect.reason = protocol::DisconnectReason::kProtocolVersionMismatch;
+    disconnect.detail = "The iPad app and the Windows application are different versions. "
+                        "Update both to the same release.";
+    channel.SendMessage(protocol::ControlType::kDisconnect, disconnect);
+    session_.Fail(protocol::DisconnectReason::kProtocolVersionMismatch, disconnect.detail);
+    return false;
+  }
+
+  session_id_ = protocol::GenerateUuid();
+  device_id_ = hello.device_id;
+  device_name_ = hello.device_name.empty() ? "iPad" : hello.device_name;
+
+  ipd::common::SetLogSessionId(session_id_);
+  ipd::common::SetLogDeviceId(device_id_);
+
+  session_.record().session_id = session_id_;
+  session_.record().device_id = device_id_;
+  session_.record().device_name = device_name_;
+
+  diagnostics_.SetSessionInfo(session_id_, device_name_, channel.peer().address,
+                              ipd::common::UnixSeconds());
+
+  IPD_INFO(kSubsystem, "hello from %s running %s, app %s", device_name_.c_str(),
+           hello.os_version.c_str(), hello.app_version.c_str());
+
+  protocol::HelloAckMessage ack;
+  ack.session_id = session_id_;
+  ack.host_name = settings_.host_name.empty() ? transport::HostName() : settings_.host_name;
+  ack.host_version = "0.1.0";
+  ack.pairing_required = !paired_devices_.IsPaired(device_id_);
+
+  if (!channel.SendMessage(protocol::ControlType::kHelloAck, ack)) {
+    session_.Fail(protocol::DisconnectReason::kInternalError, "Could not reply to the handshake.");
+    return false;
+  }
+  return true;
+}
+
+bool SessionController::DoPair(transport::ControlChannel& channel,
+                               const protocol::HelloMessage& hello) {
+  const std::string pairing_code = protocol::GeneratePairingCode();
+  if (pairing_code.empty()) {
+    session_.Fail(protocol::DisconnectReason::kInternalError,
+                  "The system random number generator is unavailable, so a pairing code could "
+                  "not be produced.");
+    return false;
+  }
+
+  // The code is shown to the user and never written to the log. Logging it
+  // would defeat the point of having it.
+  IPD_INFO(kSubsystem, "pairing requested by %s, waiting for the user to approve",
+           device_name_.c_str());
+
+  PairingPrompt prompt;
+  {
+    std::lock_guard<std::mutex> lock(prompt_mutex_);
+    prompt = pairing_prompt_;
+  }
+
+  bool user_approved = false;
+  if (prompt) {
+    user_approved = prompt(device_name_, pairing_code);
+  } else {
+    // No way to ask, so no way to consent. Refusing is the only safe default:
+    // silently accepting would let any device on the network attach a display.
+    IPD_ERROR(kSubsystem, "no pairing prompt is available, so the request cannot be approved");
+  }
+
+  protocol::PairResultMessage result;
+  if (!user_approved) {
+    result.accepted = false;
+    result.reason = protocol::DisconnectReason::kUserCancelled;
+    result.message = "The pairing request was not approved on the Windows computer.";
+    channel.SendMessage(protocol::ControlType::kPairResult, result);
+    session_.Fail(protocol::DisconnectReason::kUserCancelled, result.message);
+    return false;
+  }
+
+  // The client now sends the code the user read off the screen. This is what
+  // proves the person holding the iPad can see this computer, rather than being
+  // an arbitrary device on the same network.
+  transport::ControlMessage message;
+  transport::ChannelError error = transport::ChannelError::kNone;
+  if (!channel.Receive(message, kHandshakeTimeoutMs, error) ||
+      message.header.type != protocol::ControlType::kPairRequest) {
+    session_.Fail(protocol::DisconnectReason::kTimeout, "The iPad never sent the pairing code.");
+    return false;
+  }
+
+  protocol::PairRequestMessage request;
+  auto reader = message.reader();
+  if (!protocol::PairRequestMessage::Decode(reader, request)) {
+    session_.Fail(protocol::DisconnectReason::kMalformedMessage,
+                  "The pairing message could not be read.");
+    return false;
+  }
+
+  const bool code_matches = protocol::ConstantTimeEquals(
+      reinterpret_cast<const std::uint8_t*>(request.pairing_code.data()),
+      request.pairing_code.size(),
+      reinterpret_cast<const std::uint8_t*>(pairing_code.data()), pairing_code.size());
+
+  if (!code_matches || request.device_id != hello.device_id) {
+    result.accepted = false;
+    result.reason = protocol::DisconnectReason::kAuthenticationFailed;
+    result.message = "The code entered on the iPad did not match.";
+    channel.SendMessage(protocol::ControlType::kPairResult, result);
+    IPD_WARN(kSubsystem, "pairing rejected for %s: the code did not match", device_name_.c_str());
+    session_.Fail(protocol::DisconnectReason::kAuthenticationFailed, result.message);
+    return false;
+  }
+
+  auto secret = protocol::RandomBytes(kDeviceSecretBytes);
+  if (secret.size() != kDeviceSecretBytes) {
+    session_.Fail(protocol::DisconnectReason::kInternalError,
+                  "A device secret could not be generated.");
+    return false;
+  }
+
+  paired_devices_.Add(hello.device_id, device_name_, secret);
+  if (!paired_devices_.Save(paired_devices_path_)) {
+    // Saving failed, so this pairing will not survive a restart. The session
+    // still works; say so rather than pretending it was persisted.
+    IPD_WARN(kSubsystem,
+             "the pairing could not be saved, so this iPad will need to be paired again after "
+             "a restart");
+  }
+
+  result.accepted = true;
+  result.device_secret = secret;
+  result.message = "Paired.";
+  if (!channel.SendMessage(protocol::ControlType::kPairResult, result)) {
+    session_.Fail(protocol::DisconnectReason::kInternalError, "Could not confirm the pairing.");
+    return false;
+  }
+
+  IPD_INFO(kSubsystem, "paired with %s", device_name_.c_str());
+
+  // Issue the media token now that the device is trusted.
+  auto token_bytes = protocol::RandomBytes(4);
+  media_token_ = token_bytes.size() == 4
+                     ? (static_cast<std::uint32_t>(token_bytes[0]) |
+                        (static_cast<std::uint32_t>(token_bytes[1]) << 8) |
+                        (static_cast<std::uint32_t>(token_bytes[2]) << 16) |
+                        (static_cast<std::uint32_t>(token_bytes[3]) << 24))
+                     : 0;
+
+  protocol::AuthResultMessage auth_result;
+  auth_result.authenticated = true;
+  auth_result.session_ttl_seconds = settings_.session_ttl_seconds;
+  auth_result.media_port = media_sender_.local_port();
+  auth_result.media_token = media_token_;
+  return channel.SendMessage(protocol::ControlType::kAuthResult, auth_result);
+}
+
+bool SessionController::DoAuthenticate(transport::ControlChannel& channel,
+                                       const protocol::HelloMessage& hello) {
+  const auto* device = paired_devices_.Find(hello.device_id);
+  if (device == nullptr) return DoPair(channel, hello);
+
+  auto nonce = protocol::RandomBytes(kAuthNonceBytes);
+  if (nonce.size() != kAuthNonceBytes) {
+    session_.Fail(protocol::DisconnectReason::kInternalError,
+                  "A challenge could not be generated.");
+    return false;
+  }
+
+  protocol::AuthChallengeMessage challenge;
+  challenge.nonce = nonce;
+  if (!channel.SendMessage(protocol::ControlType::kAuthChallenge, challenge)) {
+    session_.Fail(protocol::DisconnectReason::kInternalError, "Could not send the challenge.");
+    return false;
+  }
+
+  transport::ControlMessage message;
+  transport::ChannelError error = transport::ChannelError::kNone;
+  if (!channel.Receive(message, kHandshakeTimeoutMs, error) ||
+      message.header.type != protocol::ControlType::kAuthResponse) {
+    session_.Fail(protocol::DisconnectReason::kTimeout,
+                  "The iPad did not answer the authentication challenge.");
+    return false;
+  }
+
+  protocol::AuthResponseMessage response;
+  auto reader = message.reader();
+  if (!protocol::AuthResponseMessage::Decode(reader, response)) {
+    session_.Fail(protocol::DisconnectReason::kMalformedMessage,
+                  "The authentication response could not be read.");
+    return false;
+  }
+
+  const auto expected_message = protocol::BuildAuthMessage(nonce, hello.device_id);
+  const auto expected_mac = protocol::HmacSha256(device->secret, expected_message);
+
+  // Constant time, so a wrong MAC leaks nothing about how wrong it was.
+  if (!protocol::ConstantTimeEquals(response.mac.data(), response.mac.size(),
+                                    expected_mac.data(), expected_mac.size()) ||
+      response.device_id != hello.device_id) {
+    protocol::AuthResultMessage result;
+    result.authenticated = false;
+    result.reason = protocol::DisconnectReason::kAuthenticationFailed;
+    channel.SendMessage(protocol::ControlType::kAuthResult, result);
+    IPD_WARN(kSubsystem, "authentication failed for device %s", device_name_.c_str());
+    session_.Fail(protocol::DisconnectReason::kAuthenticationFailed,
+                  "This iPad's saved pairing is no longer valid. Remove it on the Windows side "
+                  "and pair again.");
+    return false;
+  }
+
+  paired_devices_.TouchLastSeen(hello.device_id);
+  paired_devices_.Save(paired_devices_path_);
+
+  auto token_bytes = protocol::RandomBytes(4);
+  media_token_ = token_bytes.size() == 4
+                     ? (static_cast<std::uint32_t>(token_bytes[0]) |
+                        (static_cast<std::uint32_t>(token_bytes[1]) << 8) |
+                        (static_cast<std::uint32_t>(token_bytes[2]) << 16) |
+                        (static_cast<std::uint32_t>(token_bytes[3]) << 24))
+                     : 0;
+
+  protocol::AuthResultMessage result;
+  result.authenticated = true;
+  result.session_ttl_seconds = settings_.session_ttl_seconds;
+  result.media_port = media_sender_.local_port();
+  result.media_token = media_token_;
+
+  if (!channel.SendMessage(protocol::ControlType::kAuthResult, result)) {
+    session_.Fail(protocol::DisconnectReason::kInternalError,
+                  "Could not confirm authentication.");
+    return false;
+  }
+
+  IPD_INFO(kSubsystem, "authenticated %s", device_name_.c_str());
+  return true;
+}
