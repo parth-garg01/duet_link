@@ -150,4 +150,95 @@ IPD_TEST(StateChangeCallbackFires) {
   IPD_EXPECT_STREQ(observed[0], "DISCONNECTED>CONNECTING");
 }
 
+IPD_TEST(FullSessionLifecycleRepeatsCleanly) {
+  // The lifecycle sanity check from the requirements: connect, stream,
+  // disconnect, reconnect, twenty times over.
+  SessionStateMachine machine;
+  for (int iteration = 0; iteration < 20; ++iteration) {
+    IPD_EXPECT_TRUE(machine.Reset());
+    IPD_EXPECT_TRUE(ReachStreaming(machine));
+    IPD_EXPECT_TRUE(machine.TransitionTo(SessionState::kDisconnecting));
+    IPD_EXPECT_TRUE(machine.TransitionTo(SessionState::kDisconnected));
+  }
+  IPD_EXPECT_TRUE(machine.state() == SessionState::kDisconnected);
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive quality
+// ---------------------------------------------------------------------------
+
+namespace {
+
+AdaptiveQualityController::Limits DefaultLimits() {
+  AdaptiveQualityController::Limits limits;
+  limits.min_bitrate_kbps = 6000;
+  limits.max_bitrate_kbps = 80000;
+  limits.target_frame_rate = 60;
+  limits.min_frame_rate = 30;
+  limits.width = 2560;
+  limits.height = 1440;
+  return limits;
+}
+
+QualityInputs HealthyInputs() {
+  QualityInputs inputs;
+  inputs.rtt_ms = 4.0f;
+  inputs.client_decoded_fps = 60.0f;
+  inputs.frames_received_delta = 30;
+  inputs.frames_incomplete_delta = 0;
+  return inputs;
+}
+
+// The controller measures loss as incomplete / (received + incomplete), so the
+// incomplete count is derived to land on exactly the requested fraction rather
+// than being a fraction of the received count.
+QualityInputs LossyInputs(float loss_fraction, float rtt_ms) {
+  constexpr float kReceived = 30.0f;
+  QualityInputs inputs;
+  inputs.rtt_ms = rtt_ms;
+  inputs.frames_received_delta = static_cast<std::uint32_t>(kReceived);
+  inputs.frames_incomplete_delta = loss_fraction >= 1.0f
+                                       ? inputs.frames_received_delta
+                                       : static_cast<std::uint32_t>(
+                                             kReceived * loss_fraction / (1.0f - loss_fraction));
+  return inputs;
+}
+
+}  // namespace
+
+IPD_TEST(GradingReflectsLossMoreThanLatency) {
+  // A frame that never fully arrives is a visible glitch. Two extra
+  // milliseconds of latency is not, so loss must dominate the grade.
+  const auto low_latency_high_loss = LossyInputs(0.25f, 3.0f);
+  const auto high_latency_no_loss = LossyInputs(0.0f, 40.0f);
+
+  // A quarter of frames arriving broken is unusable however fast the link is.
+  IPD_EXPECT_TRUE(AdaptiveQualityController::Grade(low_latency_high_loss) ==
+                  NetworkGrade::kUnusable);
+  // Forty milliseconds with nothing lost is merely fair, not a crisis.
+  IPD_EXPECT_TRUE(AdaptiveQualityController::Grade(high_latency_no_loss) == NetworkGrade::kFair);
+}
+
+IPD_TEST(HealthyNetworkGradesExcellent) {
+  IPD_EXPECT_TRUE(AdaptiveQualityController::Grade(HealthyInputs()) == NetworkGrade::kExcellent);
+}
+
+IPD_TEST(LossCausesABitrateDrop) {
+  AdaptiveQualityController controller;
+  controller.Configure(DefaultLimits(), 40000);
+
+  // The controller rate limits changes, so the drop can land on any of the
+  // first few evaluations rather than the last one.
+  bool dropped = false;
+  bool asked_for_keyframe = false;
+  for (int i = 0; i < 4; ++i) {
+    const auto decision = controller.Evaluate(LossyInputs(0.15f, 90.0f));
+    if (decision.change_bitrate) dropped = true;
+    if (decision.request_keyframe) asked_for_keyframe = true;
+  }
+  IPD_EXPECT_TRUE(dropped);
+  IPD_EXPECT_TRUE(controller.current_bitrate_kbps() < 40000u);
+  IPD_EXPECT_TRUE(asked_for_keyframe);
+}
+
 IPD_TEST_MAIN("session")
