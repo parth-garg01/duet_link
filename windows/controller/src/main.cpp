@@ -1,0 +1,100 @@
+// iPadDisplay Windows host.
+//
+// Runs as a console application that stays resident. It listens for an iPad,
+// creates a virtual display when one connects, streams it, and removes the
+// display when the iPad goes away.
+//
+// Command line:
+//   --config <path>      use a specific configuration file
+//   --log-level <level>  trace, debug, info, warn, error, fatal
+//   --backend <name>     iddcx, duplication, or synthetic
+//   --diagnostics        print the diagnostics report every second
+//   --check              print the system report and exit without listening
+//   --list-devices       list paired devices and exit
+//   --forget <id>        remove a paired device and exit
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <string>
+
+#include "ipd/capture/frame_source.h"
+#include "ipd/common/config.h"
+#include "ipd/common/log.h"
+#include "ipd/common/time.h"
+#include "ipd/controller/session_controller.h"
+#include "ipd/controller/virtual_display.h"
+#include "ipd/encoder/encoder.h"
+#include "ipd/transport/socket.h"
+
+namespace {
+
+constexpr const char* kSubsystem = "main";
+
+std::atomic<bool> g_should_exit{false};
+ipd::controller::SessionController* g_controller = nullptr;
+
+// Ctrl+C, console close, logoff and shutdown all land here. Every one of them
+// has to remove the virtual display, because a display left behind survives
+// this process and the user would have to remove it by hand.
+BOOL WINAPI ConsoleHandler(DWORD signal) {
+  switch (signal) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+      std::printf("\nShutting down, removing the virtual display...\n");
+      g_should_exit.store(true);
+      if (g_controller != nullptr) g_controller->Stop();
+      // Windows gives a close handler only a few seconds. Sleeping briefly
+      // gives the teardown a chance to finish before the process is killed.
+      ipd::common::SleepMicros(500000);
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+struct Options {
+  std::string config_path;
+  std::string log_level;
+  std::string backend;
+  bool show_diagnostics = false;
+  bool check_only = false;
+  bool list_devices = false;
+  std::string forget_device;
+};
+
+Options ParseCommandLine(int argc, char** argv) {
+  Options options;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    auto next = [&](std::string& target) {
+      if (i + 1 < argc) target = argv[++i];
+    };
+    if (arg == "--config") next(options.config_path);
+    else if (arg == "--log-level") next(options.log_level);
+    else if (arg == "--backend") next(options.backend);
+    else if (arg == "--diagnostics") options.show_diagnostics = true;
+    else if (arg == "--check") options.check_only = true;
+    else if (arg == "--list-devices") options.list_devices = true;
+    else if (arg == "--forget") next(options.forget_device);
+    else if (arg == "--help" || arg == "-h") {
+      std::printf(
+          "iPadDisplay Windows host\n\n"
+          "  --config <path>      configuration file to use\n"
+          "  --log-level <level>  trace, debug, info, warn, error, fatal\n"
+          "  --backend <name>     iddcx, duplication, or synthetic\n"
+          "  --diagnostics        print the diagnostics report every second\n"
+          "  --check              print a system report and exit\n"
+          "  --list-devices       list paired devices and exit\n"
+          "  --forget <id>        remove a paired device and exit\n");
+      std::exit(0);
+    }
+  }
+  return options;
+}
