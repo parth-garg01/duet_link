@@ -152,3 +152,135 @@ void PrintSystemReport(const ipd::common::AppSettings& settings) {
       "  Firewall on private networks. No inbound rule is needed on public networks, and the\n"
       "  application never asks for one.\n");
 }
+
+// The console pairing prompt. A graphical build would show a dialog here; the
+// contract is the same either way, and returning false rejects the device.
+bool ConsolePairingPrompt(const std::string& device_name, const std::string& pairing_code) {
+  std::printf("\n");
+  std::printf("==================================================\n");
+  std::printf("  Pairing request from: %s\n", device_name.c_str());
+  std::printf("\n");
+  std::printf("  Enter this code on the iPad:   %s\n", pairing_code.c_str());
+  std::printf("\n");
+  std::printf("  If you did not expect this, close this window.\n");
+  std::printf("==================================================\n\n");
+  std::fflush(stdout);
+  // Showing the code is the approval. The iPad then has to send the same code
+  // back, which is what proves the person holding it can see this screen.
+  return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const Options options = ParseCommandLine(argc, argv);
+
+  const std::string config_path =
+      options.config_path.empty() ? ipd::common::DefaultConfigPath() : options.config_path;
+
+  ipd::common::Config config;
+  const bool config_existed = config.Load(config_path);
+  auto settings = ipd::common::AppSettings::FromConfig(config);
+
+  if (!options.log_level.empty()) {
+    ipd::common::LogLevel level;
+    if (ipd::common::ParseLogLevel(options.log_level, level)) settings.log_level = level;
+  }
+  if (!options.backend.empty()) settings.capture_backend = options.backend;
+
+  const auto corrections = settings.Validate();
+
+  ipd::common::LogOptions log_options;
+  log_options.level = settings.log_level;
+  log_options.to_console = true;
+  log_options.file_path = settings.log_file;
+  ipd::common::InitLogging(log_options);
+
+  IPD_INFO(kSubsystem, "iPadDisplay host 0.1.0 starting, protocol version %u",
+           ipd::protocol::kProtocolVersion);
+
+  if (!config_existed) {
+    IPD_INFO(kSubsystem, "no configuration file found, writing defaults to %s",
+             config_path.c_str());
+    settings.ApplyTo(config);
+    config.Save(config_path);
+  }
+  for (const auto& field : corrections) {
+    IPD_WARN(kSubsystem, "configuration value out of range, corrected: %s", field.c_str());
+  }
+
+  if (options.check_only) {
+    PrintSystemReport(settings);
+    ipd::common::ShutdownLogging();
+    return 0;
+  }
+
+  // Raising the timer resolution matters here: at 60 frames per second the
+  // interval is 16.6 ms, and the default 15.6 ms scheduler tick would make
+  // frame pacing lumpy.
+  ipd::common::ScopedTimerResolution timer_resolution;
+  if (!timer_resolution.active()) {
+    IPD_WARN(kSubsystem, "could not raise the timer resolution, frame pacing may be uneven");
+  }
+
+  ipd::controller::SessionController controller;
+  g_controller = &controller;
+  controller.SetPairingPrompt(ConsolePairingPrompt);
+
+  if (options.list_devices) {
+    for (const auto& device : controller.PairedDevices()) {
+      std::printf("  %s  %s\n", device.device_id.c_str(), device.device_name.c_str());
+    }
+    ipd::common::ShutdownLogging();
+    return 0;
+  }
+  if (!options.forget_device.empty()) {
+    const bool removed = controller.ForgetDevice(options.forget_device);
+    std::printf("%s\n", removed ? "Device removed." : "No such device.");
+    ipd::common::ShutdownLogging();
+    return removed ? 0 : 1;
+  }
+
+  SetConsoleCtrlHandler(ConsoleHandler, TRUE);
+
+  if (!controller.Start(settings)) {
+    IPD_FATAL(kSubsystem, "the host could not start");
+    ipd::common::ShutdownLogging();
+    return 1;
+  }
+
+  std::printf("\n");
+  std::printf("iPadDisplay is running.\n");
+  std::printf("  This computer : %s:%u\n", controller.listen_address().c_str(),
+              controller.control_port());
+  std::printf("  Open the iPadDisplay app on your iPad and it should appear automatically.\n");
+  if (!ipd::controller::VirtualDisplayManager::IsDriverInstalled()) {
+    std::printf("\n");
+    std::printf("  Warning: the virtual display driver is not installed, so no second monitor\n");
+    std::printf("  can be created yet. Run tools\\install_driver.ps1 as an administrator.\n");
+  }
+  std::printf("  Press Ctrl+C to stop.\n\n");
+  std::fflush(stdout);
+
+  std::uint64_t last_report_us = ipd::common::NowMicros();
+
+  while (!g_should_exit.load() && controller.running()) {
+    ipd::common::SleepMicros(200000);
+
+    if (options.show_diagnostics) {
+      const std::uint64_t now = ipd::common::NowMicros();
+      if (now - last_report_us >= 1000000ull) {
+        std::printf("\n%s\n", controller.diagnostics().FormatReport().c_str());
+        std::fflush(stdout);
+        last_report_us = now;
+      }
+    }
+  }
+
+  controller.Stop();
+  g_controller = nullptr;
+
+  IPD_INFO(kSubsystem, "iPadDisplay host stopped");
+  ipd::common::ShutdownLogging();
+  return 0;
+}
