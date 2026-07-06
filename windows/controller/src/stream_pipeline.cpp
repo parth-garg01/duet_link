@@ -1,0 +1,192 @@
+#include "ipd/controller/stream_pipeline.h"
+
+#include "ipd/common/log.h"
+#include "ipd/common/time.h"
+
+namespace ipd::controller {
+namespace {
+
+constexpr const char* kSubsystem = "pipeline";
+
+// How long the capture thread waits for a frame before looping. Short enough
+// that a stop request is acted on promptly, long enough not to spin.
+constexpr std::uint32_t kCaptureTimeoutMs = 100;
+constexpr std::uint32_t kSlotWaitMs = 100;
+
+}  // namespace
+
+StreamPipeline::StreamPipeline() = default;
+
+StreamPipeline::~StreamPipeline() { Stop(); }
+
+bool StreamPipeline::Start(const PipelineConfig& config, transport::MediaSender* sender) {
+  Stop();
+
+  config_ = config;
+  sender_ = sender;
+  stopping_.store(false);
+  frame_slot_.Reopen();
+  current_bitrate_kbps_.store(config.bitrate_kbps);
+
+  {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    last_error_.clear();
+  }
+
+  source_ = capture::CreateFrameSource(config.capture_backend);
+  if (!source_) {
+    ReportError(protocol::DisconnectReason::kInternalError,
+                "The capture backend '" + config.capture_backend + "' is not available.");
+    return false;
+  }
+
+  capture::FrameSourceConfig source_config;
+  source_config.width = config.width;
+  source_config.height = config.height;
+  source_config.refresh_hz = config.refresh_hz;
+  source_config.display_device_name = config.display_device_name;
+
+  if (!source_->Start(source_config)) {
+    ReportError(protocol::DisconnectReason::kDisplayCreationFailed,
+                "Frames could not be acquired from the virtual display. The display exists but "
+                "the capture backend could not attach to it.");
+    source_.reset();
+    return false;
+  }
+
+  encoder::EncoderConfig encoder_config;
+  encoder_config.width = config.width;
+  encoder_config.height = config.height;
+  encoder_config.frame_rate = config.refresh_hz;
+  encoder_config.bitrate_kbps = config.bitrate_kbps;
+  encoder_config.max_bitrate_kbps = config.max_bitrate_kbps;
+  encoder_config.keyframe_interval_frames = config.keyframe_interval_frames;
+  encoder_config.codec = config.codec;
+  encoder_config.prefer_hardware = config.prefer_hardware_encoder;
+  // Sharing the capture device is what keeps frames on the GPU from acquisition
+  // through to encode.
+  encoder_config.d3d_device = source_->graphics_device();
+
+  encoder_ = encoder::CreateEncoder(encoder_config);
+  if (!encoder_) {
+    ReportError(protocol::DisconnectReason::kEncoderFailed,
+                "No video encoder is available on this system.");
+    source_->Stop();
+    source_.reset();
+    return false;
+  }
+
+  if (!encoder_->Open(encoder_config,
+                      [this](encoder::EncodedPacket&& packet) { OnEncodedPacket(std::move(packet)); })) {
+    ReportError(protocol::DisconnectReason::kEncoderFailed,
+                "The video encoder could not be opened at " + std::to_string(config.width) + "x" +
+                    std::to_string(config.height) + ".");
+    encoder_.reset();
+    source_->Stop();
+    source_.reset();
+    return false;
+  }
+
+  // Pace the socket a little above the encoder's target. Pacing exactly at the
+  // target would starve the burst that follows a keyframe; pacing far above it
+  // would defeat the purpose.
+  if (sender_ != nullptr) {
+    const std::uint64_t bytes_per_second =
+        (static_cast<std::uint64_t>(config.bitrate_kbps) * 1000ull / 8ull) * 3ull / 2ull;
+    sender_->SetPacingRate(bytes_per_second);
+  }
+
+  running_.store(true);
+  capture_thread_ = std::thread(&StreamPipeline::CaptureLoop, this);
+  encode_thread_ = std::thread(&StreamPipeline::EncodeLoop, this);
+
+  IPD_INFO(kSubsystem, "pipeline started backend=%s %ux%u@%u %ukbps encoder=%s",
+           source_->name(), config.width, config.height, config.refresh_hz, config.bitrate_kbps,
+           encoder_->name());
+  return true;
+}
+
+void StreamPipeline::CaptureLoop() {
+  IPD_DEBUG(kSubsystem, "capture thread started");
+
+  while (running_.load() && !stopping_.load()) {
+    capture::Frame frame;
+    if (!source_->AcquireFrame(frame, kCaptureTimeoutMs)) {
+      // A timeout means nothing on the display changed, which is normal and
+      // costs no bandwidth. A fatal error means the display is gone.
+      if (source_->last_error_is_fatal()) {
+        ReportError(protocol::DisconnectReason::kDisplayCreationFailed,
+                    "The virtual display went away while streaming.");
+        break;
+      }
+      continue;
+    }
+
+    const std::uint64_t now = ipd::common::NowMicros();
+    capture_latency_.Add(now > frame.capture_us ? now - frame.capture_us : 0);
+    capture_rate_.Tick(now);
+
+    if (frame.skipped_since_previous > 0) {
+      frames_dropped_source_.fetch_add(frame.skipped_since_previous);
+    }
+
+    PendingFrame pending;
+    pending.queued_us = now;
+    pending.frame = std::move(frame);
+
+    // Storing over an unconsumed frame is the intended behaviour, not a fault.
+    // LatestSlot counts it so the diagnostics can show how often the encoder
+    // fell behind.
+    frame_slot_.Store(std::move(pending));
+  }
+
+  IPD_DEBUG(kSubsystem, "capture thread finished");
+}
+
+void StreamPipeline::EncodeLoop() {
+  IPD_DEBUG(kSubsystem, "encode thread started");
+
+  while (running_.load() && !stopping_.load()) {
+    auto pending = frame_slot_.WaitAndTake(kSlotWaitMs);
+    if (!pending.has_value()) continue;
+
+    const std::uint64_t start = ipd::common::NowMicros();
+    if (!encoder_->Encode(pending->frame)) {
+      errors_.fetch_add(1);
+      continue;
+    }
+    encode_latency_.Add(ipd::common::NowMicros() - start);
+    encode_rate_.Tick(ipd::common::NowMicros());
+  }
+
+  IPD_DEBUG(kSubsystem, "encode thread finished");
+}
+
+void StreamPipeline::OnEncodedPacket(encoder::EncodedPacket&& packet) {
+  if (sender_ == nullptr || packet.data.empty()) return;
+
+  const std::uint64_t send_start = ipd::common::NowMicros();
+  const bool sent = sender_->SendFrame(packet.frame_id, packet.capture_us, packet.keyframe,
+                                       packet.contains_parameter_sets, packet.data.data(),
+                                       packet.data.size());
+  const std::uint64_t send_end = ipd::common::NowMicros();
+
+  send_latency_.Add(send_end - send_start);
+
+  // Capture timestamp to the last byte leaving this host. This is everything
+  // the host is responsible for; network, decode and render are measured on the
+  // client and reported back through telemetry.
+  if (send_end > packet.capture_us) {
+    host_total_latency_.Add(send_end - packet.capture_us);
+  }
+
+  if (sent) {
+    frames_sent_.fetch_add(1);
+  } else {
+    errors_.fetch_add(1);
+  }
+}
+
+void StreamPipeline::RequestKeyframe() {
+  if (encoder_) encoder_->RequestKeyframe();
+}
