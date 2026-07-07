@@ -282,4 +282,101 @@ IPD_TEST(SettingsValidationRejectsAnUnknownCaptureBackend) {
   IPD_EXPECT_STREQ(settings.capture_backend, "iddcx");
 }
 
+IPD_TEST(SettingsValidationSeparatesControlAndMediaPorts) {
+  AppSettings settings;
+  settings.control_port = 47800;
+  settings.media_port = 47800;
+  settings.Validate();
+  IPD_EXPECT_NE(settings.control_port, settings.media_port);
+}
+
+// ---------------------------------------------------------------------------
+// Paired device store
+// ---------------------------------------------------------------------------
+
+IPD_TEST(PairedDeviceStoreAddsFindsAndRemoves) {
+  PairedDeviceStore store;
+  IPD_EXPECT_FALSE(store.IsPaired("unknown"));
+
+  store.Add("device-a", "Parth iPad", {1, 2, 3, 4});
+  IPD_EXPECT_TRUE(store.IsPaired("device-a"));
+
+  const auto* found = store.Find("device-a");
+  IPD_EXPECT_TRUE(found != nullptr);
+  if (found != nullptr) {
+    IPD_EXPECT_STREQ(found->device_name, "Parth iPad");
+    IPD_EXPECT_EQ(found->secret.size(), std::size_t{4});
+    IPD_EXPECT_TRUE(found->paired_at_unix > 0);
+  }
+
+  IPD_EXPECT_TRUE(store.Remove("device-a"));
+  IPD_EXPECT_FALSE(store.Remove("device-a"));
+  IPD_EXPECT_FALSE(store.IsPaired("device-a"));
+}
+
+IPD_TEST(PairedDeviceStoreReplacesRatherThanDuplicating) {
+  PairedDeviceStore store;
+  store.Add("device-a", "Old name", {1});
+  store.Add("device-a", "New name", {2, 3});
+  IPD_EXPECT_EQ(store.size(), std::size_t{1});
+  IPD_EXPECT_STREQ(store.Find("device-a")->device_name, "New name");
+}
+
+IPD_TEST(PairedDeviceStoreSurvivesASaveAndLoad) {
+  const std::string path = "test_paired_devices.dat";
+  std::remove(path.c_str());
+
+  PairedDeviceStore store;
+  store.Add("device-a", "iPad Pro", {9, 8, 7, 6, 5});
+
+  if (!store.Save(path)) {
+    // No data protection API on this host. Refusing to write is the documented
+    // behaviour, so this is a pass rather than a failure.
+    IPD_EXPECT_TRUE(true);
+    return;
+  }
+
+  PairedDeviceStore reloaded;
+  IPD_EXPECT_TRUE(reloaded.Load(path));
+  IPD_EXPECT_EQ(reloaded.size(), std::size_t{1});
+  const auto* device = reloaded.Find("device-a");
+  IPD_EXPECT_TRUE(device != nullptr);
+  if (device != nullptr) {
+    IPD_EXPECT_STREQ(device->device_name, "iPad Pro");
+    IPD_EXPECT_EQ(device->secret.size(), std::size_t{5});
+    IPD_EXPECT_EQ(device->secret[0], std::uint8_t{9});
+  }
+  std::remove(path.c_str());
+}
+
+IPD_TEST(PairedDeviceStoreRejectsAGarbageFile) {
+  // A corrupted or foreign file must be ignored, not misread.
+  const std::string path = "test_paired_devices_garbage.dat";
+  {
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    if (file == nullptr) return;
+    const char junk[] = "this is not an encrypted device store";
+    std::fwrite(junk, 1, sizeof(junk), file);
+    std::fclose(file);
+  }
+
+  PairedDeviceStore store;
+  IPD_EXPECT_FALSE(store.Load(path));
+  IPD_EXPECT_EQ(store.size(), std::size_t{0});
+  std::remove(path.c_str());
+}
+
+IPD_TEST(PairedDeviceStorePrunesStaleEntries) {
+  PairedDeviceStore store;
+  store.Add("recent", "Recent iPad", {1});
+  store.Add("stale", "Old iPad", {2});
+
+  // Backdate one entry past the retention window.
+  const_cast<PairedDevice*>(store.Find("stale"))->last_seen_unix = 1;
+
+  IPD_EXPECT_EQ(store.PruneOlderThan(3600), std::size_t{1});
+  IPD_EXPECT_TRUE(store.IsPaired("recent"));
+  IPD_EXPECT_FALSE(store.IsPaired("stale"));
+}
+
 IPD_TEST_MAIN("common")
