@@ -128,3 +128,8 @@ low, but a lockout after several failures would be better.
 The shared surface protocol assumes the host application is not malicious. It is
 not a security boundary between them; the boundary is between the user's session
 and everything outside it.
+
+## Reporting a problem
+
+Open an issue describing what an attacker can do rather than only what the code
+does. Do not include a log containing a session in progress.
