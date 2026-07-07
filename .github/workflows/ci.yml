@@ -33,3 +33,32 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure --build-config RelWithDebInfo
+
+      # Prints which encoders and capture backends the runner actually has, so a
+      # failure caused by the runner's hardware is distinguishable from a
+      # failure in the code.
+      - name: System report
+        run: .\build\bin\ipaddisplay-host.exe --check
+
+      # A short run rather than the full 300 frames. Hosted runners have no GPU
+      # encoder, so this exercises the path and reports honestly rather than
+      # producing a latency figure that would mean nothing.
+      - name: Latency probe
+        run: .\build\bin\latency_probe.exe --1080p --frames 60
+        continue-on-error: true
+
+  portable:
+    name: Protocol library, portability check
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DIPD_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
