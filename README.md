@@ -70,3 +70,53 @@ tests/              unit tests, five suites
 tools/              latency probe and developer scripts
 docs/               architecture, protocol, latency, testing, troubleshooting
 ```
+
+## Building the Windows side
+
+Needs CMake 3.20 or later and a C++17 compiler. The Windows SDK gives you the
+full pipeline; without it the build still configures and reports which
+components were compiled out rather than failing.
+
+```powershell
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+Then check what the machine can actually do:
+
+```powershell
+.\build\bin\ipaddisplay-host.exe --check
+```
+
+That reports whether the display driver is installed, which capture backends
+this build contains, every video encoder on the machine, the attached displays,
+and which network address the iPad should be looking for.
+
+## Running
+
+```powershell
+.\build\bin\ipaddisplay-host.exe
+```
+
+The host advertises itself over mDNS, waits for an iPad, shows a pairing code
+the first time a device connects, creates the virtual display, and removes it
+when the iPad disconnects. Ctrl+C shuts down cleanly and removes the display.
+
+Useful flags:
+
+| Flag | Effect |
+|---|---|
+| `--check` | print the system report and exit |
+| `--diagnostics` | print the full diagnostics report every second |
+| `--backend <name>` | `iddcx`, `duplication`, or `synthetic` |
+| `--log-level <level>` | `trace` through `fatal` |
+| `--list-devices` | list paired iPads |
+| `--forget <id>` | remove a pairing |
+
+## The driver
+
+Nothing shows on the iPad without it, because there is no display to capture.
+See [windows/driver/README.md](windows/driver/README.md) for building it with
+the WDK, signing it, and installing it. The host detects its absence and says so
+rather than claiming a display was created.
