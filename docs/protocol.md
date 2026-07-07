@@ -79,3 +79,74 @@ duplicates and dropped.
 
 Frame ids wrap. They are compared as a signed difference, so the wrap is not
 read as a jump backwards by four billion.
+
+## Message types
+
+| Value | Name | Direction |
+|---:|---|---|
+| 1 | HELLO | client to host |
+| 2 | HELLO_ACK | host to client |
+| 3 | CAPABILITIES | client to host |
+| 4 | PAIR_REQUEST | client to host |
+| 5 | PAIR_RESULT | host to client |
+| 6 | AUTH_CHALLENGE | host to client |
+| 7 | AUTH_RESPONSE | client to host |
+| 8 | AUTH_RESULT | host to client |
+| 9 | DISPLAY_CONFIG | client to host |
+| 10 | DISPLAY_CONFIG_ACK | host to client |
+| 11 | START_STREAM | either |
+| 12 | STOP_STREAM | either |
+| 13 | PING | either |
+| 14 | PONG | either |
+| 15 | DISCONNECT | either |
+| 16 | TELEMETRY_REPORT | client to host |
+| 17 | KEYFRAME_REQUEST | client to host |
+| 18 | STREAM_PARAMETERS | host to client |
+
+## Handshake
+
+```
+client                                host
+  |  HELLO (version, device id, name)  |
+  |----------------------------------->|
+  |                                    |  version checked, rejected on mismatch
+  |  HELLO_ACK (session id, pairing?)  |
+  |<-----------------------------------|
+  |                                    |
+  |         first time only            |
+  |  PAIR_REQUEST (code from screen)   |  code shown on the Windows display
+  |----------------------------------->|
+  |  PAIR_RESULT (device secret)       |  compared in constant time
+  |<-----------------------------------|
+  |                                    |
+  |         thereafter                 |
+  |  AUTH_CHALLENGE (32 byte nonce)    |
+  |<-----------------------------------|
+  |  AUTH_RESPONSE (HMAC-SHA256)       |  over nonce plus device id
+  |----------------------------------->|
+  |  AUTH_RESULT (media port, token)   |  compared in constant time
+  |<-----------------------------------|
+  |                                    |
+  |  CAPABILITIES                      |  what this iPad can display
+  |----------------------------------->|
+  |  DISPLAY_CONFIG (requested mode)   |
+  |----------------------------------->|
+  |                                    |  intersected and clamped, then the
+  |                                    |  virtual display is created
+  |  DISPLAY_CONFIG_ACK (granted mode) |
+  |<-----------------------------------|
+  |  START_STREAM                      |
+  |----------------------------------->|
+  |  STREAM_PARAMETERS                 |
+  |<-----------------------------------|
+  |                                    |
+  |  ... video on the media channel ...|
+```
+
+The host never simply grants what was asked for. The requested mode is
+intersected with the modes the host can drive and the modes the client said it
+supports, and the client is told which mode it actually got.
+
+The media destination is taken from the control socket's peer address rather
+than from anything in a message, so a client cannot direct the stream at a third
+party.
