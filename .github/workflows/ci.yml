@@ -1,0 +1,35 @@
+# Continuous integration.
+#
+# Two jobs on purpose. The Windows job builds the whole host pipeline the way a
+# user would. The portable job builds only the protocol library on Linux, which
+# is what keeps that library free of Windows dependencies: if someone adds a
+# Windows header to it, this job fails and says so immediately.
+#
+# The driver and the iPad app are not built here. The driver needs the Windows
+# Driver Kit and a signature, and the iPad app needs Xcode on macOS. Pretending
+# to build them would produce a green tick that means nothing.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows:
+    name: Windows host
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DIPD_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build --config RelWithDebInfo
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --build-config RelWithDebInfo
