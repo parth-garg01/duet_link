@@ -120,3 +120,35 @@ Nothing shows on the iPad without it, because there is no display to capture.
 See [windows/driver/README.md](windows/driver/README.md) for building it with
 the WDK, signing it, and installing it. The host detects its absence and says so
 rather than claiming a display was created.
+
+## The iPad app
+
+See [ipad/README.md](ipad/README.md) for creating the Xcode project. The two
+local network keys in `Info.plist` are not optional: without them iOS returns no
+discovery results and gives no error.
+
+## Security
+
+Local network operation is not a reason to trust the local network.
+
+- Pairing needs a code shown on the Windows screen and typed on the iPad, which
+  proves the person holding the iPad can see the computer.
+- Each paired device gets its own secret, and later sessions prove possession of
+  it through an HMAC-SHA256 challenge, compared in constant time.
+- Secrets are sealed with the Windows data protection API. If that is
+  unavailable the store refuses to write rather than falling back to plain text.
+- Every message length, array count, geometry and codec id is validated at
+  decode time. Client supplied sizes are never trusted.
+- A malformed message ends the connection rather than being worked around.
+- Nothing is sent to any cloud service.
+
+Encrypted video transport is future work and is not claimed to exist. See
+[docs/security.md](docs/security.md).
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md) - how the pieces fit and why
+- [docs/protocol.md](docs/protocol.md) - the wire format
+- [docs/latency.md](docs/latency.md) - where the milliseconds go, and measurements
+- [docs/testing.md](docs/testing.md) - what is tested and what is not
+- [docs/troubleshooting.md](docs/troubleshooting.md) - when it does not work
