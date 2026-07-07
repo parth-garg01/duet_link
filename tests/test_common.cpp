@@ -218,4 +218,68 @@ IPD_TEST(NowMicrosHasUsefulResolution) {
 // Configuration
 // ---------------------------------------------------------------------------
 
+IPD_TEST(ConfigRoundTripsThroughAFile) {
+  const std::string path = "test_config_roundtrip.conf";
+  {
+    Config config;
+    config.SetString("host_name", "test host");
+    config.SetInt("control_port", 47900);
+    config.SetBool("adaptive_quality", false);
+    IPD_EXPECT_TRUE(config.Save(path));
+  }
+  {
+    Config config;
+    IPD_EXPECT_TRUE(config.Load(path));
+    IPD_EXPECT_STREQ(config.GetString("host_name", ""), "test host");
+    IPD_EXPECT_EQ(config.GetInt("control_port", 0), 47900);
+    IPD_EXPECT_FALSE(config.GetBool("adaptive_quality", true));
+  }
+  std::remove(path.c_str());
+}
+
+IPD_TEST(ConfigReturnsFallbackForMissingAndMalformedValues) {
+  Config config;
+  IPD_EXPECT_EQ(config.GetInt("nonexistent", 7), 7);
+  config.SetString("not_a_number", "banana");
+  IPD_EXPECT_EQ(config.GetInt("not_a_number", 7), 7);
+  IPD_EXPECT_TRUE(config.GetBool("nonexistent", true));
+}
+
+IPD_TEST(SettingsValidationClampsOutOfRangeValues) {
+  // A hand edited configuration file is untrusted input just like a packet.
+  AppSettings settings;
+  settings.default_width = 99999;
+  settings.default_height = 1;
+  settings.default_refresh_hz = 1000;
+  settings.target_bitrate_kbps = 5000000;
+  settings.control_port = 80;
+
+  const auto corrected = settings.Validate();
+
+  IPD_EXPECT_TRUE(settings.default_width <= 7680u);
+  IPD_EXPECT_TRUE(settings.default_height >= 480u);
+  IPD_EXPECT_TRUE(settings.default_refresh_hz <= 240u);
+  IPD_EXPECT_TRUE(settings.target_bitrate_kbps <= settings.max_bitrate_kbps);
+  IPD_EXPECT_TRUE(settings.control_port >= 1024u);
+  IPD_EXPECT_TRUE(corrected.size() >= 4);
+}
+
+IPD_TEST(SettingsValidationFixesInvertedBitrateRange) {
+  AppSettings settings;
+  settings.min_bitrate_kbps = 50000;
+  settings.max_bitrate_kbps = 10000;
+  settings.target_bitrate_kbps = 30000;
+  settings.Validate();
+  IPD_EXPECT_TRUE(settings.min_bitrate_kbps <= settings.max_bitrate_kbps);
+  IPD_EXPECT_TRUE(settings.target_bitrate_kbps >= settings.min_bitrate_kbps);
+  IPD_EXPECT_TRUE(settings.target_bitrate_kbps <= settings.max_bitrate_kbps);
+}
+
+IPD_TEST(SettingsValidationRejectsAnUnknownCaptureBackend) {
+  AppSettings settings;
+  settings.capture_backend = "screenshot";
+  settings.Validate();
+  IPD_EXPECT_STREQ(settings.capture_backend, "iddcx");
+}
+
 IPD_TEST_MAIN("common")
