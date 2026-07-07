@@ -168,4 +168,54 @@ IPD_TEST(LatencyTrackerWindowStaysBounded) {
   IPD_EXPECT_EQ(summary.total_count, 200000ull);
 }
 
+IPD_TEST(LatencyTrackerHandlesAnEmptyWindow) {
+  LatencyTracker tracker;
+  const auto summary = tracker.Snapshot();
+  IPD_EXPECT_EQ(summary.count, 0ull);
+  IPD_EXPECT_EQ(summary.p95_us, 0ull);
+}
+
+IPD_TEST(RateCounterMeasuresOverRealElapsedTime) {
+  RateCounter counter;
+  // Sixty ticks spread across exactly one simulated second.
+  for (int i = 0; i < 61; ++i) {
+    counter.Tick(static_cast<std::uint64_t>(i) * 16667);
+  }
+  IPD_EXPECT_NEAR(counter.rate(), 60.0, 2.0);
+  IPD_EXPECT_EQ(counter.total(), 61ull);
+}
+
+IPD_TEST(ThroughputCounterConvertsToMegabits) {
+  ThroughputCounter counter;
+  // Roughly 5 MB over one second, which is 40 Mbps.
+  counter.Add(0, 0);
+  counter.Add(1000000, 5000000);
+  IPD_EXPECT_NEAR(counter.megabits_per_second(), 40.0, 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// Timing
+// ---------------------------------------------------------------------------
+
+IPD_TEST(NowMicrosIsMonotonic) {
+  std::uint64_t previous = NowMicros();
+  for (int i = 0; i < 10000; ++i) {
+    const std::uint64_t now = NowMicros();
+    IPD_EXPECT_TRUE(now >= previous);
+    previous = now;
+  }
+}
+
+IPD_TEST(NowMicrosHasUsefulResolution) {
+  // A clock that only ticks every 16 ms cannot measure a 4 ms encode step.
+  const std::uint64_t start = NowMicros();
+  std::uint64_t changed_at = start;
+  for (int i = 0; i < 1000000 && changed_at == start; ++i) changed_at = NowMicros();
+  IPD_EXPECT_TRUE(changed_at - start < 1000);  // better than one millisecond
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
 IPD_TEST_MAIN("common")
