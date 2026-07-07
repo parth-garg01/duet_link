@@ -93,3 +93,49 @@ capture. Lower the resolution or the frame rate.
 **A rising `Incomplete at client` count** means fragments are being lost. The
 adaptive controller lowers the bitrate on its own. If it sits at the floor and
 loss continues, the link cannot carry that resolution.
+
+## The virtual display did not go away
+
+The worst failure mode, because it outlives the process. Every exit path removes
+it: a clean disconnect, Ctrl+C, closing the console window, logoff and shutdown.
+The controller removes it again during shutdown as a second line of defence.
+
+If one is somehow left behind:
+
+```powershell
+pnputil /enum-devices /class Display
+pnputil /remove-device "<instance id>"
+```
+
+Please report it along with `%LOCALAPPDATA%\iPadDisplay\ipaddisplay.log`,
+because it means an exit path was missed.
+
+## Pairing problems
+
+**The code does not match.** It is regenerated for every attempt and shown only
+on the Windows screen. It is never written to the log, so it cannot be recovered
+from one.
+
+**"This iPad no longer has the pairing."** The Windows side remembers the device
+but the iPad's Keychain entry is gone, usually after a reinstall. Remove it on
+the Windows side and pair again:
+
+```powershell
+.\ipaddisplay-host.exe --list-devices
+.\ipaddisplay-host.exe --forget <device-id>
+```
+
+**The store cannot be written.** If the Windows data protection API is
+unavailable the store refuses to write rather than falling back to plain text,
+and logs a warning. The session still works; the pairing will not survive a
+restart.
+
+## Getting more detail
+
+```powershell
+.\build\bin\ipaddisplay-host.exe --log-level debug --diagnostics
+```
+
+The log at `%LOCALAPPDATA%\iPadDisplay\ipaddisplay.log` carries the session id
+and device id on every line, so one session can be filtered out of a long file.
+Pairing codes, device secrets, nonces and MACs are never written to it.
