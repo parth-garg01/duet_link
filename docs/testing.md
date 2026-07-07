@@ -64,3 +64,60 @@ that matter in that layer are partial reads, message boundaries and timeouts,
 and none of them reproduce against a mock. One test sends a large message one
 byte at a time with pauses and asserts that nothing is delivered until the last
 byte arrives.
+
+## What is not tested, and why
+
+**The IddCx driver.** It needs the WDK to build and a signed installation to
+load. Its contract with the host is validated at run time by both sides.
+
+**The iPad app.** It needs Xcode on macOS. The protocol layer it depends on is
+covered from the C++ side, which is the part most likely to be got wrong.
+
+**Real Wi-Fi behaviour.** Loopback has no radio and no contention. Loss is
+simulated at the reassembler rather than at the network.
+
+**Long running stability.** The plan asks for a 30 minute run. The instruments
+are in place and the bounded containers make unbounded growth a test failure
+rather than a slow leak, but the run itself needs the full stack.
+
+Tests that need hardware the machine may not have report a skip rather than a
+pass, so an absent GPU encoder never looks like a verified one.
+
+## Sanity checks by phase
+
+### Build
+
+```powershell
+cmake --build build             # must be warning clean
+ctest --test-dir build
+```
+
+### Runtime
+
+```powershell
+.\build\bin\ipaddisplay-host.exe --check
+.\build\bin\latency_probe.exe --1440p --frames 300
+```
+
+The probe reports dropped frames and rejected fragments alongside latency. Both
+should be zero over loopback; anything else is a defect rather than a network
+condition.
+
+### Lifecycle
+
+The sequence the plan asks to be repeated twenty times is covered in
+`test_session` at the state machine level. The full version, with a real iPad,
+needs the driver installed:
+
+```
+start the host
+open the iPad app and connect
+confirm Display 2 appears in Windows Display Settings
+drag a window onto it
+close the iPad app
+confirm Display 2 disappears
+reopen and reconnect
+```
+
+Watch for a display left behind after the client goes. That is the failure mode
+worth being most careful about, because it outlives the process.
