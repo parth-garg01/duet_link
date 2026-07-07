@@ -91,3 +91,40 @@ No cloud service, no telemetry upload, no account. The iPad app declares
 Pairing codes, device secrets, nonces and derived MACs are never logged. Session
 and device identifiers are, because they are what makes a log useful for
 support, and neither is a credential.
+
+## What is not implemented
+
+Stated plainly, because an unstated gap is worse than a known one.
+
+### Video is not encrypted
+
+The H.264 stream travels the local network in the clear. Anyone able to capture
+traffic on that network can reconstruct the contents of the virtual display.
+
+The authentication above controls **who can start a session**, not who can
+observe one already running. On a WPA2 or WPA3 network the link layer provides
+confidentiality against outsiders, but not against another device already on the
+network.
+
+This is listed as future work in the product plan and is not claimed to exist. A
+reasonable implementation would derive a key during authentication and encrypt
+media payloads with an AEAD, at a per frame cost that would need measuring
+against the latency budget.
+
+### The control channel is not encrypted either
+
+Authentication does not leak the secret, since only nonces and MACs cross the
+wire. Everything else on the control channel, including device names and
+telemetry, is in the clear.
+
+### There is no rate limit on pairing attempts
+
+A device on the network can attempt pairing repeatedly. Each attempt needs a
+fresh code from the screen and a user watching it, so the practical exposure is
+low, but a lockout after several failures would be better.
+
+### The driver is not hardened against a hostile host process
+
+The shared surface protocol assumes the host application is not malicious. It is
+not a security boundary between them; the boundary is between the user's session
+and everything outside it.
