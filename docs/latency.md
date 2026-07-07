@@ -59,3 +59,23 @@ Reproduce with:
 ```powershell
 .\build\bin\latency_probe.exe --1440p --frames 300
 ```
+
+## What has not been measured
+
+Stated explicitly, because a partial figure presented as a whole one is the
+easiest way to mislead about latency.
+
+**Real display capture.** The probe uses the synthetic source, which generates a
+frame in system memory and uploads it to the GPU. That upload is a full frame
+copy across the bus, and the IddCx path does not perform it: the driver hands
+over a texture that is already GPU resident. The encode figure above therefore
+includes work the real path does not do, and the real path should be faster.
+
+**Real Wi-Fi.** The probe sends over loopback. Loopback has no radio, no
+contention and no retransmission, so its transport figure is a floor rather than
+a prediction. Expect several milliseconds and a good deal more variance on a
+real network, which is exactly why the adaptive quality controller reacts to
+what the client reports rather than to what the host hopes.
+
+**Decode and render.** Both need an iPad. The client measures and reports them,
+and the diagnostics view shows them as "not reported" until it does.
