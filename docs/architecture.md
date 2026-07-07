@@ -53,3 +53,82 @@ authentication, display negotiation, pings and telemetry. It is separate on
 purpose: control messages need reliability and ordering, and video needs
 neither, so forcing them down one connection would make video wait behind
 control retransmissions.
+
+## Components and why the boundaries are where they are
+
+### protocol
+
+Portable C++ with no Windows headers, so it and its tests build and run
+anywhere. The Swift mirror in `ipad/Connection/ProtocolCodec.swift` describes
+the same bytes.
+
+Every limit lives in `version.h` so both ends agree on them, and every decode
+validates before allocating. Geometry, codec ids and array counts are checked at
+decode time rather than at use time, so an out of range value never reaches the
+display or encoder layers at all.
+
+### windows/common
+
+Logging, configuration, monotonic timing, metrics, bounded buffers, and the
+paired device store.
+
+`LatestSlot` and `BoundedQueue` are here rather than in the pipeline because the
+requirement that a queue never grows is a property of the whole system, and
+having one implementation makes it checkable.
+
+### windows/transport
+
+Sockets, control message framing, UDP media transport, and an mDNS responder.
+
+The mDNS responder exists because Windows has no general purpose one an
+application can register a service with. It answers only for the records it
+publishes and never caches or forwards, which keeps the attack surface of an
+always listening multicast socket small.
+
+### windows/capture
+
+Three backends behind one interface:
+
+| Backend | What it observes | When it is used |
+|---|---|---|
+| `iddcx` | the driver's own surface | preferred, lowest latency |
+| `duplication` | the virtual display's DXGI output | driver present, shared surface unavailable |
+| `synthetic` | nothing, it generates a pattern | development and diagnostics only |
+
+The synthetic backend is never presented to a user as a display. It exists so
+the encoder, transport, decoder and renderer could be built and measured before
+the driver was signed, and so the non display stages can be measured in
+isolation. It logs a warning every time it starts.
+
+The duplication backend is a real capture of a real monitor, attached to the
+DXGI output belonging to the virtual display. If no virtual display exists there
+is no output to attach to and `Start` fails, which is the point.
+
+### windows/encoder
+
+An abstraction whose interface states the two latency properties rather than
+leaving them to the implementation: no frame reordering, and one frame in for
+one packet out.
+
+The Media Foundation implementation reaches Quick Sync, NVENC and AMD encoding
+through one code path. See [latency.md](latency.md) for why it runs its own
+event thread.
+
+### windows/controller
+
+The session state machine, the virtual display lifecycle, the streaming
+pipeline, adaptive quality, and diagnostics.
+
+The state machine holds no sockets, threads or Windows types, which is what
+makes it directly testable. It is the guarantee that a session cannot reach
+`STREAMING` without having authenticated, and that is a security property rather
+than a tidiness one.
+
+### windows/driver
+
+The IddCx indirect display driver. Built separately with the WDK. See
+[windows/driver/README.md](../windows/driver/README.md).
+
+### ipad
+
+The SwiftUI client. See [ipad/README.md](../ipad/README.md).
