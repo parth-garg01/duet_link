@@ -150,3 +150,51 @@ supports, and the client is told which mode it actually got.
 The media destination is taken from the control socket's peer address rather
 than from anything in a message, so a client cannot direct the stream at a third
 party.
+
+## Validation at decode time
+
+Range checks happen in the decoder, not at the point of use, so an out of range
+value never reaches the display or encoder layers:
+
+| Field | Accepted range |
+|---|---|
+| width | 640 to 7680 |
+| height | 480 to 4320 |
+| refresh | 24 to 240 Hz |
+| scale factor | 0.5 to 4.0 |
+| bitrate | 1 to 500000 kbps |
+| string length | 256 bytes |
+| array elements | 64 |
+| control payload | 64 KiB |
+| media payload | 1200 bytes |
+| encoded frame | 4 MiB |
+| fragments per frame | 4096 |
+
+An absurd bitrate is treated as a protocol error rather than silently clamped,
+because it usually means the two sides disagree about units.
+
+## Discovery
+
+DNS-SD over mDNS, service type `_ipaddisplay._tcp`. The host answers a PTR query
+with the SRV, TXT and A records together, which is the difference between the
+host appearing on the iPad instantly and appearing after three more round trips.
+
+TXT record keys:
+
+| Key | Meaning |
+|---|---|
+| `txtvers` | TXT record format, currently 1 |
+| `proto` | protocol version the host speaks |
+| `mediaport` | UDP port for video |
+| `driver` | `ok` or `missing`, so the iPad can warn before connecting |
+| `busy` | `1` when a session is already active |
+
+## Versioning
+
+The version appears in both headers and again in HELLO. The header version says
+how to parse; the HELLO version says what the peer speaks.
+
+A mismatch ends the connection with `PROTOCOL_VERSION_MISMATCH` and a message
+telling the user to update both applications. Any change to a message layout
+requires a version bump in `protocol/include/ipd/protocol/version.h` and the
+same change in the Swift mirror.
