@@ -113,4 +113,59 @@ IPD_TEST(LatestSlotSurvivesConcurrentProducerAndConsumer) {
 // BoundedQueue
 // ---------------------------------------------------------------------------
 
+IPD_TEST(BoundedQueueDropsOldestWhenFull) {
+  BoundedQueue<int> queue(3);
+  IPD_EXPECT_FALSE(queue.Push(1));
+  IPD_EXPECT_FALSE(queue.Push(2));
+  IPD_EXPECT_FALSE(queue.Push(3));
+  IPD_EXPECT_TRUE(queue.Push(4));  // 1 was discarded
+
+  IPD_EXPECT_EQ(queue.depth(), std::size_t{3});
+  IPD_EXPECT_EQ(queue.dropped(), 1ull);
+  IPD_EXPECT_EQ(*queue.TryPop(), 2);
+}
+
+IPD_TEST(BoundedQueueNeverExceedsCapacity) {
+  BoundedQueue<int> queue(8);
+  for (int i = 0; i < 10000; ++i) queue.Push(i);
+  IPD_EXPECT_EQ(queue.depth(), std::size_t{8});
+  IPD_EXPECT_TRUE(queue.peak_depth() <= 8);
+}
+
+IPD_TEST(BoundedQueueZeroCapacityStillHoldsOne) {
+  // A capacity of zero would deadlock a producer, so it is treated as one.
+  BoundedQueue<int> queue(0);
+  queue.Push(42);
+  IPD_EXPECT_EQ(queue.capacity(), std::size_t{1});
+  IPD_EXPECT_EQ(*queue.TryPop(), 42);
+}
+
+// ---------------------------------------------------------------------------
+// Metrics
+// ---------------------------------------------------------------------------
+
+IPD_TEST(LatencyTrackerReportsPercentiles) {
+  LatencyTracker tracker(1000);
+  for (int i = 1; i <= 100; ++i) tracker.Add(static_cast<std::uint64_t>(i) * 100);
+
+  const auto summary = tracker.Snapshot();
+  IPD_EXPECT_EQ(summary.count, 100ull);
+  IPD_EXPECT_EQ(summary.min_us, 100ull);
+  IPD_EXPECT_EQ(summary.max_us, 10000ull);
+  IPD_EXPECT_NEAR(summary.mean_us, 5050.0, 1.0);
+  IPD_EXPECT_TRUE(summary.p95_us >= 9000ull && summary.p95_us <= 10000ull);
+  IPD_EXPECT_TRUE(summary.p50_us >= 4900ull && summary.p50_us <= 5200ull);
+}
+
+IPD_TEST(LatencyTrackerWindowStaysBounded) {
+  // A thirty minute session at sixty frames per second is over a hundred
+  // thousand samples. The window is what stops that from becoming a leak.
+  LatencyTracker tracker(600);
+  for (int i = 0; i < 200000; ++i) tracker.Add(static_cast<std::uint64_t>(i % 1000));
+
+  const auto summary = tracker.Snapshot();
+  IPD_EXPECT_EQ(summary.count, 600ull);
+  IPD_EXPECT_EQ(summary.total_count, 200000ull);
+}
+
 IPD_TEST_MAIN("common")
