@@ -132,3 +132,61 @@ The IddCx indirect display driver. Built separately with the WDK. See
 ### ipad
 
 The SwiftUI client. See [ipad/README.md](../ipad/README.md).
+
+## Session lifecycle
+
+```
+client connects
+  handshake, version check          reject on mismatch with a specific message
+  pairing or authentication         code on first contact, HMAC afterwards
+  capabilities exchanged            what the iPad can actually display
+  display configuration negotiated  intersected and clamped, never echoed
+  virtual display created           Windows gains a monitor here
+  pipeline started
+  ... streaming, pings, telemetry, adaptive quality ...
+client disconnects
+  pipeline stopped
+  virtual display removed
+```
+
+The last two steps matter most. The display must go away when the client does,
+on every exit path: a clean disconnect, a Wi-Fi drop, a client crash, Ctrl+C, a
+console window close, and a Windows shutdown. A display left behind survives the
+process and the user has to remove it by hand.
+
+Teardown order is pipeline first, then display. The other order would leave the
+capture backend reading an output being torn down.
+
+## Threading
+
+| Thread | Owner | What it does |
+|---|---|---|
+| accept loop | `SessionController` | waits for a client, runs the session |
+| capture | `StreamPipeline` | acquires frames, stores into the slot |
+| encode | `StreamPipeline` | takes from the slot, submits to the encoder |
+| encoder events | `MfH264Encoder` | services the MFT event queue |
+| mDNS listener | `MdnsResponder` | answers discovery queries |
+| swap chain | driver | pulls frames from IddCx |
+
+Threads communicate through the bounded containers rather than shared mutable
+state. The one place a lock is held across a call into another component is the
+Direct3D immediate context, which is not thread safe and is guarded explicitly.
+
+Callbacks never run under a lock held by the caller. The state machine
+copies its callback, releases the mutex, then invokes it, because calling into
+the controller while holding the state lock is how a deadlock gets built.
+
+## Failure handling
+
+The principle is that a failure should name what to try next.
+
+Rather than "Connection failed", the host says which port could not be bound,
+that another instance may be running, and that the firewall may have blocked it.
+Rather than a silent absence of displays, it says the driver is not installed and
+which script installs it. Rather than a generic decode error, the client says a
+fragment was probably lost and asks for a keyframe.
+
+Where a requirement genuinely cannot be met, the code says so and stops. The
+paired device store refuses to write in plain text when the data protection API
+is unavailable, because losing a pairing costs one re-pair while leaking one
+costs the property the pairing exists to provide.
